@@ -171,6 +171,23 @@ Optional fields:
 - `masks`
 - `zernike_prior`
 
+Optional noise-model fields (not converted to TensorFlow, used by inference and
+quality control):
+
+- `icovs`: per-pixel inverse variance of the **raw** stamp, shape `(N, H, W)`.
+  A value of `0` marks a pixel without information; `NaN` marks a sample whose
+  inverse variance is unavailable.
+- `norm_factor`: per-sample divisor applied to the raw stamp to obtain the
+  normalised `sources`, shape `(N,)`. The value `1e-10` marks a zero-flux stamp.
+
+`wf_psf.data.inverse_variance.resolve_inverse_variance` converts `icovs` to the
+units of `sources` (`icovs * norm_factor**2`).
+
+When a complete dataset is split, every per-source array is split, and the
+drawn indices are recorded on the data adapter (`train_indices`,
+`test_indices`, `is_training`). `join_data()` joins the canonical keys and the
+optional fields above.
+
 **Requirements**
 
 - All canonical fields must be **array-like** and share the same leading dimension (N,).
