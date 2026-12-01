@@ -1,0 +1,32 @@
+resources:
+
+  star_matching:
+    # Matching result computed by the caller with
+    # wf_psf.inference.star_matching.generate_matched_psf_models and passed
+    # through provided_resources.
+    default: {}
+
+
+metrics:
+
+  matched_goodness_of_fit:
+    enabled: true
+    required_resources:
+      - star_matching.default
+    params: {}
+
+
+rejection:
+
+  matched_goodness_of_fit:
+    enabled: true
+    diagnostic: reduced_chi2
+    policy:
+      threshold:
+        value: 3.0
+        operator: "<"
+
+reporting:
+
+  save_metrics: true
+  log_statistics: true
