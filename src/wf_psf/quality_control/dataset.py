@@ -182,10 +182,13 @@ def build_quality_control_dataset(
 
     Parameters
     ----------
-    data : DataAdapter, dict, dataclass or object
+    data : DataAdapter, QualityControlDataset, dict, dataclass or object
         Input dataset. A ``DataAdapter`` must hold its complete (joined)
-        dataset; its train/test split provides ``is_training``. A ``dict``,
-        dataclass (e.g. ``SHEPSFDataset``) or object is read field by field.
+        dataset; its train/test split provides ``is_training``. A
+        ``QualityControlDataset`` is returned unchanged (its icovs are already
+        resolved, so resolving them again would rescale them twice), apart from
+        an ``is_training`` override. A ``dict``, dataclass (e.g.
+        ``SHEPSFDataset``) or object is read field by field.
     target_field : str, optional
         Name of the source-image field. Defaults to ``sources`` if present,
         else ``images``.
@@ -214,6 +217,16 @@ def build_quality_control_dataset(
     ValueError
         If per-sample arrays are not aligned with the sources.
     """
+    if isinstance(data, QualityControlDataset):
+        if is_training is None:
+            return data
+        if np.shape(is_training) != (len(data),):
+            raise ValueError(
+                f"is_training must have shape ({len(data)},), "
+                f"got {np.shape(is_training)}."
+            )
+        return replace(data, is_training=np.asarray(is_training, dtype=bool))
+
     container = _as_container(data)
     source_field = _resolve_source_field(container, target_field)
     sources = np.asarray(container[source_field])
