@@ -9,6 +9,7 @@ quality metric implementations used to assess dataset sample quality.
 
 from .pixel_masks import PixelMaskMetric
 from .goodness_of_fit import GoodnessOfFitMetric
+from .matched_goodness_of_fit import MatchedGoodnessOfFitMetric
 from .base import QualityMetric
 from wf_psf.utils.registry import Registry
 
@@ -41,4 +42,5 @@ def build_metrics_registry():
     registry = MetricsRegistry()
     registry.register_metric(PixelMaskMetric)
     registry.register_metric(GoodnessOfFitMetric)
+    registry.register_metric(MatchedGoodnessOfFitMetric)
     return registry
