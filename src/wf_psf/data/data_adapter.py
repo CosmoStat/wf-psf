@@ -55,6 +55,7 @@ from wf_psf.data.constants import (
     DEFAULT_SEED,
     DEFAULT_TRAIN_FRACTION,
     DATASET_INDEX_KEY,
+    PER_SAMPLE_OPTIONAL_KEYS,
 )
 from wf_psf.data.data_utils import DatasetContainer, to_container
 from wf_psf.data.tensorflow_converter import TensorFlowDatasetConverter
@@ -173,6 +174,11 @@ class DataAdapter:
         self._test_data = None
         self._complete_data = None
 
+        # Indices of the train/test samples in the complete dataset ordering
+        # (set by split_data, or train-then-test order for pre-split inputs).
+        self._train_indices = None
+        self._test_indices = None
+
         # Determine Structure state
         if dataset.is_complete():
             self._structure_state = StructureState.COMPLETE
@@ -207,6 +213,16 @@ class DataAdapter:
 
         self._train_data = to_container(dataset.train.copy())
         self._test_data = to_container(dataset.test.copy())
+
+        # A pre-split dataset is joined as train followed by test (join_data).
+        if (
+            DATASET_INDEX_KEY in self._train_data
+            and DATASET_INDEX_KEY in self._test_data
+        ):
+            n_train = len(self._train_data[DATASET_INDEX_KEY])
+            n_test = len(self._test_data[DATASET_INDEX_KEY])
+            self._train_indices = np.arange(n_train)
+            self._test_indices = np.arange(n_train, n_train + n_test)
 
     def _resolve_target_field(self, split=None):
         """Resolve the target field name from adapter parameters.
@@ -302,6 +318,11 @@ class DataAdapter:
         return self._complete_data
 
     @property
+    def complete_numpy_data(self):
+        """Return the complete dataset as NumPy arrays, whatever the representation."""
+        return self._complete_data
+
+    @property
     def train_data(self):
         """Return the training set in the current representation."""
         if self._representation_state == RepresentationState.TENSORFLOW:
@@ -355,6 +376,53 @@ class DataAdapter:
             return None
         return self._complete_data.get("zernike_prior", None)
 
+    @property
+    def icovs(self):
+        """Get the raw-stamp inverse variances for the complete dataset."""
+        if self._complete_data is None:
+            return None
+        return self._complete_data.get("icovs", None)
+
+    @property
+    def norm_factor(self):
+        """Get the per-sample normalisation factors for the complete dataset."""
+        if self._complete_data is None:
+            return None
+        return self._complete_data.get("norm_factor", None)
+
+    @property
+    def train_indices(self) -> Optional[np.ndarray]:
+        """Indices of the training samples in the complete dataset.
+
+        For a dataset split by :meth:`split_data`, these are the indices drawn
+        from the complete dataset. For a dataset provided already split, the
+        complete ordering is train followed by test (as produced by
+        :meth:`join_data`). ``None`` if the dataset has not been split.
+        """
+        return None if self._train_indices is None else self._train_indices.copy()
+
+    @property
+    def test_indices(self) -> Optional[np.ndarray]:
+        """Indices of the test samples in the complete dataset.
+
+        See :attr:`train_indices` for the ordering convention. ``None`` if
+        the dataset has not been split.
+        """
+        return None if self._test_indices is None else self._test_indices.copy()
+
+    @property
+    def is_training(self) -> Optional[np.ndarray]:
+        """Boolean array over the complete dataset, True for training samples.
+
+        ``None`` if the dataset has not been split.
+        """
+        if self._train_indices is None or self._test_indices is None:
+            return None
+        n = len(self._train_indices) + len(self._test_indices)
+        flags = np.zeros(n, dtype=bool)
+        flags[self._train_indices] = True
+        return flags
+
     def split_data(self, ratio: Optional[float] = None, seed: Optional[int] = None):
         """Split the complete dataset into train and test sets if not already split.
 
@@ -392,9 +460,12 @@ class DataAdapter:
             seed = seed if seed is not None else self._seed
             logger.info(f"Setting random seed for train-test split to {seed}....")
 
-            self._train_data, self._test_data = self._split(
-                self._complete_data, ratio=ratio, seed=seed
-            )
+            (
+                self._train_data,
+                self._test_data,
+                self._train_indices,
+                self._test_indices,
+            ) = self._split(self._complete_data, ratio=ratio, seed=seed)
         else:
             logger.info(
                 "Split data already exists; reusing existing train/test split (idempotent call)."
@@ -410,7 +481,9 @@ class DataAdapter:
         Parameters
         ----------
         keys : list of str, optional
-            Dataset fields to join. If None, uses the canonical dataset keys.
+            Dataset fields to join. If None, uses the canonical dataset keys
+            plus the optional per-sample fields (``masks``, ``zernike_prior``,
+            ``icovs``, ``norm_factor``).
 
         Raises
         ------
@@ -427,8 +500,10 @@ class DataAdapter:
         if self._train_data is None or self._test_data is None:
             raise RuntimeError("Train or test data is missing; cannot join.")
 
-        # Join on specified keys or CANONICAL_KEYS by default
-        keys_to_join = keys or self._canonical_keys
+        # Join on specified keys, or canonical + optional per-sample keys by default
+        keys_to_join = keys or list(
+            dict.fromkeys([*self._canonical_keys, *PER_SAMPLE_OPTIONAL_KEYS])
+        )
 
         self._complete_data = {
             k: np.concatenate([self._train_data[k], self._test_data[k]], axis=0)
@@ -539,6 +614,10 @@ class DataAdapter:
             Dictionary containing the training subset.
         test_data : dict
             Dictionary containing the test subset.
+        train_idx : np.ndarray
+            Indices of the training samples in ``data``.
+        test_idx : np.ndarray
+            Indices of the test samples in ``data``.
 
         Raises
         ------
@@ -584,7 +663,7 @@ class DataAdapter:
                 train_data[k] = v
                 test_data[k] = v
 
-        return train_data, test_data
+        return train_data, test_data, train_idx, test_idx
     
 
     def release_numpy(self):

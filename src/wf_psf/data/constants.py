@@ -19,6 +19,18 @@ CANONICAL_DATASET_KEYS = (
 )  # canonical dataset fields
 OPTIONAL_KEYS = ("masks", "zernike_prior")
 INFERENCE_OPTIONAL_KEYS = OPTIONAL_KEYS + ("sources",)
+
+# Optional per-sample noise-model fields. They are not converted to TensorFlow
+# (not part of any schema) but are kept aligned with the canonical fields when
+# a dataset is split or joined.
+#   icovs:       per-pixel inverse variance of the *raw* stamp (e-^-2), shape
+#                (n, H, W). NaN = unavailable, 0 = no information (masked).
+#   norm_factor: per-sample divisor applied to the raw stamp to obtain the
+#                normalised source image (e-), shape (n,).
+NOISE_MODEL_KEYS = ("icovs", "norm_factor")
+PER_SAMPLE_OPTIONAL_KEYS = OPTIONAL_KEYS + NOISE_MODEL_KEYS
+# Value written by she_psf_wavediff's ``normalize_images`` for zero-flux stamps.
+NORM_FACTOR_SENTINEL = 1e-10
 DATASET_INDEX_KEY = "positions"
 DEFAULT_TRAIN_FRACTION = 0.8  # default train/test split ratio
 DEFAULT_SEED = 42  # default RNG seed for reproducible splits
