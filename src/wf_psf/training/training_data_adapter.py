@@ -40,6 +40,11 @@ class TrainingDataAdapter:
         self._train_targets = self._prepare_targets(train_data, split="train")
         self._validation_targets = self._prepare_targets(val_data, split="validation")
 
+        # --- Split provenance (indices into the complete dataset) ---
+        self._train_indices = getattr(base_adapter, "train_indices", None)
+        self._validation_indices = getattr(base_adapter, "test_indices", None)
+        self._is_training = getattr(base_adapter, "is_training", None)
+
         logger.debug("Training data snapshot ready.")
 
     # ---- Helpers ----
@@ -110,3 +115,19 @@ class TrainingDataAdapter:
         Validation targets
         """
         return self._validation_targets
+
+    # ---- Split provenance ----
+    @property
+    def train_indices(self):
+        """Return the indices of the training samples in the complete dataset."""
+        return self._train_indices
+
+    @property
+    def validation_indices(self):
+        """Return the indices of the validation samples in the complete dataset."""
+        return self._validation_indices
+
+    @property
+    def is_training(self):
+        """Return a boolean array over the complete dataset, True for training samples."""
+        return self._is_training
