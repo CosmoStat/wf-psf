@@ -708,6 +708,36 @@ inference:
 - `data_config_path` is intended for cases where inference is performed in a different data context than training, for example using an updated or alternative prior. Leave blank if the trained model's own configuration is sufficient.
 - `correct_centroids` and `add_ccd_misalignments` are independent model behaviour flags that modify PSF model computation during inference. Both retrieve their required data from the trained model configuration file — no additional configuration is required to enable them.
 
+### 5. Optional: star matching (`matching`)
+
+`wf_psf.inference.star_matching.generate_matched_psf_models` fits the trained
+model to each observed star in flux and Zernike tip/tilt, by maximum likelihood
+with the per-pixel inverse variance (`icovs`). The matched stamps are the input
+for chi-square validation and quality control. When the model is loaded from an
+inference configuration, an optional `matching` block under `inference`
+configures the matcher; every key is optional:
+
+```yaml
+inference:
+  # ... fields above ...
+  matching:
+    method: fast            # exact | fast
+    anchors: 2              # fast: oversampled re-linearisations
+    polish_max_iter: 3      # fast: exact iterations after the fast stage (0 = quick look)
+    polish_tol_chi2: 1.0e-3 # fast: stop when the predicted chi2 decrease is below this
+    max_iter: 25
+    tol_chi2: 1.0e-3
+    fd_step: 1.0e-3         # micron, finite-difference step
+    batch_size: 8           # stars rendered together (memory)
+    init: auto              # auto | zero | moments
+    compute_errors: true
+```
+
+The stamps must have the size the model renders (`output_dim` at the training
+`output_Q`), so do not override `output_Q`/`output_dim` for matching. The
+positions must be those the model was built with, since the physical layer
+looks them up exactly.
+
 
 (master_config_file)=
 ## Master Configuration
