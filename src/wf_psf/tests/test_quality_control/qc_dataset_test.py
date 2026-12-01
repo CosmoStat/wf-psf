@@ -190,3 +190,16 @@ def test_pipeline_runs_on_built_dataset():
     assert result.valid_mask.shape == (N,)
     assert not result.valid_mask[1]
     assert result.valid_mask[2:].all()
+
+
+def test_building_from_a_built_dataset_does_not_rescale_icovs():
+    """Resolved icovs must not be multiplied by norm_factor**2 a second time."""
+    qc = build_quality_control_dataset(_she_like_dict())
+    again = build_quality_control_dataset(qc)
+    assert again is qc
+    flags = np.array([True, False] * (N // 2))
+    flagged = build_quality_control_dataset(qc, is_training=flags)
+    np.testing.assert_array_equal(flagged.icovs, qc.icovs)
+    np.testing.assert_array_equal(flagged.is_training, flags)
+    with pytest.raises(ValueError, match="is_training"):
+        build_quality_control_dataset(qc, is_training=flags[:-1])

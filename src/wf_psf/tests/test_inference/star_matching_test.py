@@ -1,0 +1,294 @@
+"""Unit tests for wf_psf.inference.star_matching.
+
+The first part tests the configuration and the fast-mode surrogate on a toy
+model (a translated Gaussian); the solver itself is tested in
+``variable_projection_test.py``. The second part matches stars rendered by a
+small ``physical_poly`` model.
+
+:Authors: Tobias Liaudat <tobias.liaudat@cea.fr>
+"""
+
+import copy
+
+import numpy as np
+import pytest
+
+from wf_psf.inference.star_matching import (
+    FourierShiftRenderer,
+    MatchingConfig,
+    StarMatcher,
+    _model_has_tip_tilt,
+    estimate_shift_matrix,
+    generate_matched_psf_models,
+)
+from wf_psf.inference.variable_projection import fisher_errors, levenberg_marquardt
+from wf_psf.tests.test_inference.toy_renderer import TOY_M, ToyRenderer, toy_problem
+from wf_psf.utils.read_config import RecursiveNamespace
+
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+def test_matching_config_defaults_and_mapping():
+    cfg = MatchingConfig()
+    assert cfg.method == "fast" and cfg.anchors == 2 and cfg.polish_max_iter == 3
+    assert cfg.polish_tol_chi2 == pytest.approx(1e-3)
+    assert MatchingConfig.from_mapping(None) == cfg
+    assert MatchingConfig.from_mapping(cfg) is cfg
+    cfg2 = MatchingConfig.from_mapping({"method": "exact", "batch_size": 4})
+    assert cfg2.method == "exact" and cfg2.batch_size == 4
+    cfg3 = MatchingConfig.from_mapping(RecursiveNamespace(method="exact", anchors=1))
+    assert cfg3.anchors == 1
+    cfg4 = MatchingConfig(shift_matrix=[[0, 6.8], [6.8, 0]])
+    assert np.allclose(cfg4.shift_matrix, TOY_M)
+
+
+@pytest.mark.parametrize(
+    "values, match",
+    [
+        ({"method": "adam"}, "method"),
+        ({"init": "random"}, "init"),
+        ({"anchors": 0}, "anchors"),
+        ({"polish_max_iter": -1}, "polish_max_iter"),
+        ({"tol_chi2": 0.0}, "tol_chi2"),
+        ({"shift_matrix": [1.0, 2.0]}, "shift_matrix"),
+        ({"unknown_key": 1}, "Unknown matching configuration keys"),
+    ],
+)
+def test_matching_config_validation(values, match):
+    with pytest.raises(ValueError, match=match):
+        MatchingConfig.from_mapping(values)
+
+
+# --------------------------------------------------------------------------- #
+# Fast-mode surrogate
+# --------------------------------------------------------------------------- #
+def test_fourier_shift_renderer_reproduces_translation():
+    toy = ToyRenderer(2)
+    zeta0 = np.array([[0.01, -0.02], [0.0, 0.03]])
+    fast = FourierShiftRenderer(
+        toy.render_oversampled(zeta0), zeta0, TOY_M, toy.output_Q
+    )
+    idx = np.arange(2)
+    np.testing.assert_allclose(fast.render(zeta0, idx), toy.render(zeta0), atol=1e-12)
+    zeta = zeta0 + np.array([[0.03, 0.01], [-0.02, 0.04]])  # shifts of ~0.1-0.3 px
+    np.testing.assert_allclose(fast.render(zeta, idx), toy.render(zeta), atol=1e-6)
+    np.testing.assert_allclose(
+        fast.jacobian(zeta, idx), toy.jacobian(zeta), rtol=1e-3, atol=1e-6
+    )
+
+
+def test_estimate_shift_matrix_recovers_toy_matrix():
+    toy = ToyRenderer(3)
+    zeta0 = np.array([[0.0, 0.0], [0.02, -0.01], [-0.03, 0.02]])
+    # The toy Jacobian uses a small step (1e-4 um): the central-difference bias
+    # is O(step^2 / sigma_psf^2).
+    m = estimate_shift_matrix(toy, toy.render_oversampled(zeta0), zeta0)
+    np.testing.assert_allclose(m, TOY_M, atol=1e-3)
+
+
+def test_lm_on_fourier_surrogate_reaches_exact_optimum():
+    rng = np.random.default_rng(4)
+    toy, d, w, _, _ = toy_problem(rng, n=4)
+    zeta0 = np.zeros((4, 2))
+    fast = FourierShiftRenderer(
+        toy.render_oversampled(zeta0), zeta0, TOY_M, toy.output_Q
+    )
+    res_fast = levenberg_marquardt(
+        d, w, zeta0, fast.render, fast.jacobian, tol_chi2=1e-6
+    )
+    res_exact = levenberg_marquardt(
+        d, w, zeta0, toy.render, toy.jacobian, tol_chi2=1e-6
+    )
+    sigma = fisher_errors(w, res_exact.flux, res_exact.psf, res_exact.jacobian)
+    np.testing.assert_array_less(
+        np.abs(res_fast.zeta - res_exact.zeta), 0.05 * sigma[:, 1:]
+    )
+
+
+def test_model_has_tip_tilt_rule():
+    class Stub:
+        def __init__(self, data):
+            self.data = data
+
+    on = RecursiveNamespace(correct_centroids=True)
+    off = RecursiveNamespace(correct_centroids=False)
+    assert _model_has_tip_tilt(Stub({"positions": 1, "sources": 1}), on)
+    assert not _model_has_tip_tilt(Stub({"positions": 1}), on)
+    assert not _model_has_tip_tilt(Stub({"positions": 1, "sources": 1}), off)
+    assert not _model_has_tip_tilt(object(), on)
+
+
+def test_matcher_rejects_models_without_hooks():
+    with pytest.raises(TypeError, match="required for matching"):
+        StarMatcher(object(), model_params=RecursiveNamespace())
+
+
+# --------------------------------------------------------------------------- #
+# Integration with a small physical_poly model
+# --------------------------------------------------------------------------- #
+POSITIONS = np.array([[150.0, 250.0], [500.0, 520.0], [820.0, 330.0]], np.float32)
+ZETA_TRUE = np.array([[0.02, -0.03], [-0.04, 0.01], [0.0, 0.05]])
+FLUX_TRUE = np.array([0.98, 1.02, 1.0])
+SIGMA_NOISE = 2e-4
+
+
+@pytest.fixture(scope="module")
+def small_model():
+    from wf_psf.psf_models import psf_models
+    from wf_psf.tests.conftest import training_config
+
+    params = copy.deepcopy(training_config.model_params)
+    params.model_name = "physical_poly"
+    params.n_bins_lambda = 4
+    params.use_prior = True
+    params.correct_centroids = False
+    params.add_ccd_misalignments = False
+    params.reference_shifts = ["-1/3", "-1/3"]
+    params.LP_filter_length = 2
+    params.interpolation_type = None  # exact position lookup
+    params.interpolation_args = None
+    data = {"positions": POSITIONS, "zernike_prior": np.zeros((3, 3), np.float32)}
+    model = psf_models.get_psf_model(params, training_config.training_hparams, data)
+    return model, params
+
+
+@pytest.fixture(scope="module")
+def synthetic_stars(small_model):
+    model, params = small_model
+    wl = np.linspace(550.0, 900.0, 20)
+    seds = np.stack([np.column_stack([wl, np.ones_like(wl)])] * 3)
+    renderer = StarMatcher(model, params)._renderer(POSITIONS, seds)
+    clean = FLUX_TRUE[:, None, None] * renderer.render(ZETA_TRUE, np.arange(3))
+    rng = np.random.default_rng(5)
+    sources = clean + rng.normal(0.0, SIGMA_NOISE, clean.shape)
+    icovs = np.full(clean.shape, 1.0 / SIGMA_NOISE**2)
+    return sources, icovs, seds
+
+
+@pytest.fixture(scope="module")
+def exact_and_fast(small_model, synthetic_stars):
+    model, params = small_model
+    sources, icovs, seds = synthetic_stars
+    out = {}
+    for method in ("exact", "fast"):
+        matcher = StarMatcher(model, params, {"method": method, "batch_size": 2})
+        out[method] = matcher.match(
+            sources, POSITIONS, seds, icovs=icovs, zeta_init=np.zeros((3, 2))
+        )
+    return out
+
+
+@pytest.mark.parametrize("method", ["exact", "fast"])
+def test_matcher_recovers_synthetic_stars(exact_and_fast, method):
+    res = exact_and_fast[method]
+    assert res.converged.all() and res.fitted.all() and res.noise_model.all()
+    np.testing.assert_array_less(np.abs(res.zeta - ZETA_TRUE), 5 * res.sigma[:, 1:])
+    np.testing.assert_array_less(np.abs(res.flux - FLUX_TRUE), 5 * res.sigma[:, 0])
+    assert np.all(np.abs(res.reduced_chi2 - 1) < 0.25)
+    assert np.all(res.dof == 32 * 32 - 3)
+    assert np.all((res.p_value > 0) & (res.p_value < 1))
+
+
+def test_fast_mode_agrees_with_exact_mode(exact_and_fast):
+    exact, fast = exact_and_fast["exact"], exact_and_fast["fast"]
+    np.testing.assert_array_less(
+        np.abs(fast.zeta - exact.zeta), 0.1 * exact.sigma[:, 1:]
+    )
+    np.testing.assert_allclose(fast.chi2, exact.chi2, atol=0.05)
+    assert fast.shift_matrix is not None and exact.shift_matrix is None
+    # Tip/tilt index 1 moves columns, index 2 moves rows (positive scale).
+    assert fast.shift_matrix[1, 0] > 1 and fast.shift_matrix[0, 1] > 1
+    assert np.all(np.abs(np.diag(fast.shift_matrix)) < 0.1 * fast.shift_matrix[1, 0])
+
+
+def test_stars_without_noise_model(small_model, synthetic_stars):
+    """No icov: MAD-weighted fit, no statistics. Zero icov: no information, not fitted."""
+    model, params = small_model
+    sources, icovs, seds = synthetic_stars
+    icovs = icovs.copy()
+    icovs[1] = np.nan  # unavailable
+    icovs[2] = 0.0  # no information on any pixel
+    res = StarMatcher(model, params, {"method": "exact"}).match(
+        sources, POSITIONS, seds, icovs=icovs, zeta_init=np.zeros((3, 2))
+    )
+    np.testing.assert_array_equal(res.fitted, [True, True, False])
+    np.testing.assert_array_equal(res.noise_model, [True, False, False])
+    assert np.isfinite(res.chi2[0]) and np.isnan(res.chi2[1:]).all()
+    assert np.isnan(res.reduced_chi2[1:]).all() and np.isnan(res.flux[2])
+    assert np.all(np.isfinite(res.stamps))
+    assert np.abs(res.zeta[1] - ZETA_TRUE[1]).max() < 0.005
+    np.testing.assert_array_equal(res.zeta[2], [0.0, 0.0])
+
+
+def test_generate_matched_psf_models_converts_raw_icovs(
+    small_model, synthetic_stars, exact_and_fast
+):
+    model, params = small_model
+    sources, icovs, seds = synthetic_stars
+    norm_factor = np.array([1.0e4, 5.0e4, 2.0e5])
+    dataset = {
+        "positions": POSITIONS,
+        "seds": seds,
+        "images": sources,
+        "masks": np.zeros(sources.shape, np.int8),
+        "icovs": icovs / norm_factor[:, None, None] ** 2,  # raw units
+        "norm_factor": norm_factor,
+    }
+    res = generate_matched_psf_models(
+        dataset,
+        psf_model=model,
+        model_params=params,
+        matching_config={"method": "exact"},
+        zeta_init=np.zeros((3, 2)),
+    )
+    np.testing.assert_allclose(res.chi2, exact_and_fast["exact"].chi2, rtol=1e-6)
+    np.testing.assert_allclose(res.zeta, exact_and_fast["exact"].zeta, atol=1e-9)
+
+
+def test_matcher_checks_stamp_size(small_model, synthetic_stars):
+    model, params = small_model
+    sources, icovs, seds = synthetic_stars
+    with pytest.raises(ValueError, match="output_dim"):
+        StarMatcher(model, params).match(sources[:, :-1, :-1], POSITIONS, seds)
+
+
+def test_auto_init_uses_moments_without_model_tip_tilt(small_model, synthetic_stars):
+    model, params = small_model
+    sources, _, _ = synthetic_stars
+    zeta0 = StarMatcher(model, params).initial_offsets(
+        sources, np.zeros(sources.shape, bool)
+    )
+    # No tip/tilt in the model (correct_centroids is False): start from moments.
+    # They are biased by the (random) aberrations, so only check the scale.
+    assert zeta0.shape == (3, 2)
+    assert np.all(np.isfinite(zeta0)) and np.abs(zeta0).max() < 0.3
+    assert np.any(zeta0 != 0)
+
+
+def test_inference_config_path_uses_its_matching_block(monkeypatch, small_model):
+    import wf_psf.inference.star_matching as sm
+
+    model, params = small_model
+    captured = {}
+
+    def fake_loader(path, view):
+        captured["path"] = path
+        return model, params, None, RecursiveNamespace(method="exact", batch_size=3)
+
+    def fake_match(self, *args, **kwargs):
+        captured["config"] = self.config
+        return "result"
+
+    monkeypatch.setattr(sm, "_load_model_from_inference_config", fake_loader)
+    monkeypatch.setattr(sm.StarMatcher, "match", fake_match)
+    dataset = {
+        "positions": POSITIONS,
+        "seds": np.zeros((3, 5, 2)),
+        "sources": np.zeros((3, 32, 32)),
+    }
+    out = generate_matched_psf_models(dataset, inference_config_path="inf.yaml")
+    assert out == "result" and captured["path"] == "inf.yaml"
+    assert captured["config"].method == "exact" and captured["config"].batch_size == 3
+    with pytest.raises(ValueError, match="psf_model or inference_config_path"):
+        generate_matched_psf_models(dataset)
