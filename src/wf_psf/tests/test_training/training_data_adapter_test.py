@@ -117,3 +117,17 @@ def test_inputs_without_seds(base_adapter):
     assert np.array_equal(train_inputs[0], base_adapter.train_data["positions"])
     assert len(val_inputs) == 1
     assert np.array_equal(val_inputs[0], base_adapter.test_data["positions"])
+
+
+def test_split_provenance_is_forwarded(base_adapter):
+    """The training adapter exposes the base adapter's split indices."""
+    base_adapter.train_indices = np.array([0, 2, 4, 5, 7])
+    base_adapter.test_indices = np.array([1, 3, 6])
+    flags = np.zeros(8, dtype=bool)
+    flags[base_adapter.train_indices] = True
+    base_adapter.is_training = flags
+
+    tda = TrainingDataAdapter(base_adapter)
+    np.testing.assert_array_equal(tda.train_indices, [0, 2, 4, 5, 7])
+    np.testing.assert_array_equal(tda.validation_indices, [1, 3, 6])
+    np.testing.assert_array_equal(tda.is_training, flags)

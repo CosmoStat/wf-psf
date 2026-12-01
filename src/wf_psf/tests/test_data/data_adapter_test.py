@@ -538,3 +538,109 @@ class TestDataAdapterConvertTensorFlow:
 
         with pytest.raises(RuntimeError, match="No converter provided"):
             adapter.convert_to_tensorflow(simPSF=None, n_bins_lambda=10, mode=DatasetMode.TRAIN)
+
+
+class TestDataAdapterSplitProvenance:
+    """Train/test indices, is_training and noise-model fields."""
+
+    @staticmethod
+    def _complete_with_noise_model(n=10):
+        rng = np.random.default_rng(1)
+        return {
+            "positions": rng.random((n, 2)),
+            "sources": rng.random((n, 8, 8)),
+            "masks": np.zeros((n, 8, 8), dtype=np.int8),
+            "seds": rng.random((n, 3, 2)),
+            "icovs": rng.random((n, 8, 8)),
+            "norm_factor": rng.random(n) + 1.0,
+            "flux": rng.random(n),
+        }
+
+    def test_indices_none_before_split(self, loaded_complete, mock_converter):
+        adapter = DataAdapter(
+            dataset=loaded_complete, converter=mock_converter, params=shallow_params()
+        )
+        assert adapter.train_indices is None
+        assert adapter.test_indices is None
+        assert adapter.is_training is None
+
+    def test_split_records_indices(self, mock_converter):
+        complete = self._complete_with_noise_model()
+        adapter = DataAdapter(
+            dataset=FakeLoadedDataset(complete=complete),
+            converter=mock_converter,
+            params=shallow_params(),
+        )
+        adapter.split_data(ratio=0.7, seed=3)
+
+        train_idx, test_idx = adapter.train_indices, adapter.test_indices
+        assert len(train_idx) == 7 and len(test_idx) == 3
+        np.testing.assert_array_equal(
+            np.sort(np.concatenate([train_idx, test_idx])), np.arange(10)
+        )
+        # Every per-sample field, including the noise model, follows the indices
+        for key in ["sources", "positions", "icovs", "norm_factor", "flux"]:
+            np.testing.assert_array_equal(
+                adapter.train_data[key], complete[key][train_idx]
+            )
+            np.testing.assert_array_equal(adapter.test_data[key], complete[key][test_idx])
+
+        flags = adapter.is_training
+        assert flags.dtype == bool and flags.sum() == 7
+        assert np.all(flags[train_idx]) and not np.any(flags[test_idx])
+
+    def test_indices_are_copies(self, mock_converter):
+        adapter = DataAdapter(
+            dataset=FakeLoadedDataset(complete=self._complete_with_noise_model()),
+            converter=mock_converter,
+            params=shallow_params(),
+        )
+        adapter.split_data(seed=0)
+        adapter.train_indices[:] = -1
+        assert np.all(adapter.train_indices >= 0)
+
+    def test_presplit_indices_follow_join_order(self, loaded_split, mock_converter):
+        adapter = DataAdapter(
+            dataset=loaded_split, converter=mock_converter, params=split_params()
+        )
+        np.testing.assert_array_equal(adapter.train_indices, np.arange(8))
+        np.testing.assert_array_equal(adapter.test_indices, np.arange(8, 10))
+
+        train_sources = adapter.train_data["sources"].copy()
+        adapter.join_data()
+        np.testing.assert_array_equal(
+            adapter.complete_data["sources"][adapter.train_indices], train_sources
+        )
+        # split_data reuses the existing split, so the indices stay valid
+        adapter.split_data()
+        np.testing.assert_array_equal(adapter.train_indices, np.arange(8))
+
+    def test_join_keeps_noise_model_fields(self, mock_converter):
+        complete = self._complete_with_noise_model()
+        train = {k: v[:6] for k, v in complete.items()}
+        test = {k: v[6:] for k, v in complete.items()}
+        adapter = DataAdapter(
+            dataset=FakeLoadedDataset(train=train, test=test),
+            converter=mock_converter,
+            params=RecursiveNamespace(
+                train=RecursiveNamespace(target_field="sources"),
+                test=RecursiveNamespace(target_field="sources"),
+                canonical_keys=["sources", "positions", "seds"],
+            ),
+        )
+        adapter.join_data()
+        for key in ["sources", "positions", "seds", "masks", "icovs", "norm_factor"]:
+            np.testing.assert_array_equal(adapter.complete_data[key], complete[key])
+        np.testing.assert_array_equal(adapter.icovs, complete["icovs"])
+        np.testing.assert_array_equal(adapter.norm_factor, complete["norm_factor"])
+        # Fields outside the canonical and per-sample optional keys are not joined
+        assert "flux" not in adapter.complete_data
+
+    def test_complete_numpy_data_after_conversion(self, loaded_complete, mock_converter):
+        adapter = DataAdapter(
+            dataset=loaded_complete, converter=mock_converter, params=complete_params()
+        )
+        adapter.convert_to_tensorflow(
+            simPSF=None, n_bins_lambda=10, mode=DatasetMode.INFERENCE
+        )
+        assert adapter.complete_numpy_data is adapter._complete_data
