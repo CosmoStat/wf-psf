@@ -5,6 +5,7 @@ Defines the dataset object containing the data required for PSF model generation
 :Authors:
     Jennifer Pollack <jennifer.pollack@cea.fr>
 """
+from __future__ import annotations
 
 from dataclasses import dataclass
 from numpy.typing import ArrayLike
