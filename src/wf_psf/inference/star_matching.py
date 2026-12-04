@@ -15,14 +15,18 @@ drives the fit.
 
 Two modes are available (:class:`MatchingConfig`):
 
-``exact``
-    Every iteration renders the full WaveDiff model; the Jacobian is taken by
-    central finite differences.
+``exact`` (default)
+    Every iteration renders the full WaveDiff model.
 ``fast``
     Tip/tilt translates the PSF, so the first iterations shift a polychromatic
     PSF computed once on the oversampled grid (Fourier shift, then ``Q x Q``
     pooling), re-anchored ``anchors`` times. Exact iterations (at most
     ``polish_max_iter``) then converge to the exact-mode optimum.
+
+The exact Jacobian ``d psf / d zeta`` is analytic by default: a hand-written
+forward-mode derivative of the polychromatic PSF layer
+(:func:`_make_jvp_function`), three FFTs per wavelength. ``jacobian:
+finite_difference`` takes central finite differences instead (four renders).
 
 The returned stamps are always full-model renders. The model is used through
 its public attributes (:data:`_MODEL_HOOKS`); with ``interpolation_type: None``
@@ -55,6 +59,7 @@ from wf_psf.inference.variable_projection import (
     levenberg_marquardt,
 )
 from wf_psf.psf_models.tf_modules.tf_layers import TFBatchPolychromaticPSF
+from wf_psf.psf_models.tf_modules.tf_modules import TFBuildPhase
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +91,8 @@ class MatchingConfig:
 
     Attributes
     ----------
-    method : {"fast", "exact"}
-        Optimisation mode, see the module documentation.
+    method : {"exact", "fast"}
+        Optimisation mode, see the module documentation. Default ``"exact"``.
     anchors : int
         Fast mode: number of oversampled PSF evaluations (re-linearisations).
     polish_max_iter : int
@@ -103,9 +108,14 @@ class MatchingConfig:
         chi-square decrease predicted by a Gauss-Newton step. ``t`` means about
         ``sqrt(t)`` Fisher standard deviations from the optimum. Floored at
         ``CHI2_FLOAT32_FLOOR * chi2``.
+    jacobian : {"analytic", "finite_difference"}
+        Exact Jacobian ``d psf / d zeta``: hand-written forward-mode derivative
+        of the PSF layer (default), or central finite differences. Models whose
+        PSF layer is not a ``TFBatchPolychromaticPSF`` fall back to finite
+        differences.
     fd_step : float
-        Central finite-difference step in microns (exact Jacobian and
-        shift-matrix estimate). Keep it small compared with the PSF core: at
+        Central finite-difference step in microns, for ``jacobian:
+        finite_difference``. Keep it small compared with the PSF core: at
         0.03 um (0.2 px) the shift matrix comes out 3 % low (D-019).
     lambda_init : float
         Initial Levenberg-Marquardt damping.
@@ -122,12 +132,13 @@ class MatchingConfig:
         shift (row, col). Estimated from the model if omitted.
     """
 
-    method: str = "fast"
+    method: str = "exact"
     anchors: int = 2
     polish_max_iter: int = 3
     polish_tol_chi2: float = 1e-3
     max_iter: int = 25
     tol_chi2: float = 1e-3
+    jacobian: str = "analytic"
     fd_step: float = 1e-3
     lambda_init: float = 1e-3
     batch_size: int = 8
@@ -141,6 +152,8 @@ class MatchingConfig:
             raise ValueError(f"Unknown matching method '{self.method}'.")
         if self.init not in ("auto", "zero", "moments"):
             raise ValueError(f"Unknown matching init '{self.init}'.")
+        if self.jacobian not in ("analytic", "finite_difference"):
+            raise ValueError(f"Unknown matching jacobian '{self.jacobian}'.")
         for name in ("anchors", "batch_size", "max_iter"):
             if int(getattr(self, name)) < 1:
                 raise ValueError(f"'{name}' must be >= 1.")
@@ -212,6 +225,113 @@ def _make_render_function(psf_model, oversampled: bool = False) -> Callable:
     return render
 
 
+def _make_jvp_function(psf_model) -> Callable:
+    r"""Compile ``(opd0, packed_seds, zeta) -> [psf, d psf / d zeta]`` (analytic JVP).
+
+    Hand-written forward-mode derivative of the polychromatic PSF layer
+    (:class:`TFBatchPolychromaticPSF`) with respect to the tip/tilt offsets.
+    For one wavelength, the pupil field is :math:`U = O\,e^{ikW}` (OPD
+    :math:`W`, obscurations :math:`O`, :math:`k = 2\pi/\lambda`), the
+    monochromatic stamp is :math:`p = C/S` with
+    :math:`C = \mathcal{P}\,|\mathcal{F}U|^2` (:math:`\mathcal{F}` the padded
+    FFT, :math:`\mathcal{P}` the centred crop and :math:`Q \times Q` average
+    pooling) and :math:`S = \sum C`. With :math:`\partial_j U = ik Z_j U`:
+
+    .. math::
+
+        \partial_j C = \mathcal{P}\,2\,\mathrm{Re}\big[\overline{\mathcal{F}U}\,
+        \mathcal{F}(ik Z_j U)\big], \qquad
+        \partial_j p = \big(\partial_j C - p \textstyle\sum \partial_j C\big)/S,
+
+    and the polychromatic stamp sums the SED-weighted monochromatic stamps.
+    Each wavelength costs three FFTs (field and two derivatives) for the whole
+    batch, against four renders for central differences. Only the
+    ``output_Q * output_dim`` central frequencies are kept after the FFT
+    (equivalent to the layer's ``fftshift`` and crop), so intensities are only
+    formed on the stamp. The phase, obscurations and padding come from the
+    model's own :class:`TFBuildPhase`.
+
+    The stars of one call must share the wavelength bins (``phase_N`` and
+    ``lambda_obs`` of the packed SEDs), as SEDs on a common wavelength grid do;
+    :class:`ZernikeOffsetRenderer` checks this.
+
+    Parameters
+    ----------
+    psf_model : tf.keras.Model
+        Model whose ``tf_batch_poly_PSF`` is a :class:`TFBatchPolychromaticPSF`.
+
+    Returns
+    -------
+    callable
+        Compiled function returning a float64 tensor of shape
+        ``(n, 3, output_dim, output_dim)``: the unit-flux stamps, then the
+        derivatives with respect to ``zeta_1`` and ``zeta_2`` (per micron).
+
+    Raises
+    ------
+    TypeError
+        If the model's PSF layer is of another type (its forward model may
+        differ from the one differentiated here).
+    """
+    layer = psf_model.tf_batch_poly_PSF
+    if type(layer) is not TFBatchPolychromaticPSF:
+        raise TypeError(
+            f"The analytic Jacobian supports TFBatchPolychromaticPSF layers, not "
+            f"{type(layer).__name__}."
+        )
+    q, dim = int(layer.output_Q), int(layer.output_dim)
+    crop = q * dim
+    obscurations = layer.obscurations
+    zmaps = tf.stack([psf_model.zernike_maps[k] for k in TIP_TILT_INDICES])
+    zmaps_complex = tf.cast(zmaps, tf.complex64)[None]
+
+    def one_wavelength(opd, elems):
+        # elems: (n, 3) packed (phase_N, lambda_obs, SED weight) of one bin.
+        build = TFBuildPhase(elems[0, 0], elems[0, 1], obscurations)
+        field = build.apply_obscurations(build.opd_to_phase(opd))  # (n, P, P)
+        ik = tf.complex(0.0, 2.0 * np.pi / elems[0, 1])
+        fields = tf.concat([field[:, None], ik * zmaps_complex * field[:, None]], 1)
+        n, pupil = tf.shape(fields)[0], tf.shape(fields)[2]
+        spectrum = tf.signal.fft2d(
+            build.zero_padding_diffraction(tf.reshape(fields, [-1, pupil, pupil]))
+        )
+        # fftshift then centred crop == these frequencies of the unshifted FFT.
+        freq = tf.math.floormod(tf.range(crop) - crop // 2, tf.shape(spectrum)[1])
+        spectrum = tf.gather(tf.gather(spectrum, freq, axis=1), freq, axis=2)
+        spectrum = tf.reshape(spectrum, [n, 3, crop, crop])
+        e_re = tf.cast(tf.math.real(spectrum[:, :1]), tf.float64)
+        e_im = tf.cast(tf.math.imag(spectrum[:, :1]), tf.float64)
+        de_re = tf.cast(tf.math.real(spectrum[:, 1:]), tf.float64)
+        de_im = tf.cast(tf.math.imag(spectrum[:, 1:]), tf.float64)
+        intensity = tf.concat(
+            [e_re**2 + e_im**2, 2.0 * (e_re * de_re + e_im * de_im)], axis=1
+        )
+        pooled = tf.reduce_mean(
+            tf.reshape(intensity, [n, 3, dim, q, dim, q]), axis=[3, 5]
+        )
+        total = tf.reduce_sum(pooled[:, :1], axis=[2, 3], keepdims=True)
+        psf = pooled[:, :1] / total
+        dpsf = (
+            pooled[:, 1:]
+            - psf * tf.reduce_sum(pooled[:, 1:], axis=[2, 3], keepdims=True)
+        ) / total
+        sed = tf.cast(elems[:, 2], tf.float64)[:, None, None, None]
+        return sed * tf.concat([psf, dpsf], axis=1)
+
+    @tf.function(reduce_retracing=True)
+    def jvp(opd0, packed, zeta):
+        opd = opd0 + tf.einsum("bk,kij->bij", zeta, zmaps)
+        per_wavelength = tf.map_fn(  # one bin at a time bounds the memory
+            lambda elems: one_wavelength(opd, elems),
+            tf.transpose(packed, [1, 0, 2]),
+            fn_output_signature=tf.float64,
+            parallel_iterations=1,
+        )
+        return tf.reduce_sum(per_wavelength, axis=0)
+
+    return jvp
+
+
 class ZernikeOffsetRenderer:
     """Full WaveDiff forward model with a tip/tilt offset (exact renders).
 
@@ -228,10 +348,13 @@ class ZernikeOffsetRenderer:
     packed_seds : tf.Tensor
         Packed SEDs, as produced by the dataset converter.
     fd_step : float
-        Finite-difference step in microns.
+        Finite-difference step in microns (when ``jvp_fn`` is None).
     render_fn, oversampled_fn : callable, optional
         Compiled render functions, shared across batches to avoid retracing.
         Compiled here if omitted.
+    jvp_fn : callable, optional
+        Compiled analytic JVP (:func:`_make_jvp_function`). The Jacobian is
+        taken by finite differences if omitted.
     """
 
     def __init__(
@@ -242,6 +365,7 @@ class ZernikeOffsetRenderer:
         fd_step: float = 1e-3,
         render_fn: Callable | None = None,
         oversampled_fn: Callable | None = None,
+        jvp_fn: Callable | None = None,
     ):
         self._opd0 = psf_model.predict_opd(positions)
         self._packed = packed_seds
@@ -254,6 +378,10 @@ class ZernikeOffsetRenderer:
             oversampled_fn = _make_render_function(psf_model, oversampled=True)
         self._render_fn = render_fn
         self._oversampled_fn = oversampled_fn
+        self._jvp_fn = jvp_fn
+        # The batched JVP needs the same wavelength bins for all stars.
+        bins = np.asarray(packed_seds)[:, :, :2]
+        self._shared_bins = bool(np.all(bins == bins[:1]))
 
     def subset(self, idx: np.ndarray) -> ZernikeOffsetRenderer:
         """Return a renderer for the stars ``idx`` only (shares the compiled functions)."""
@@ -279,6 +407,26 @@ class ZernikeOffsetRenderer:
         return self._run(self._oversampled_fn, zeta, idx)
 
     def jacobian(self, zeta: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        """Return ``d psf / d zeta`` of the stars ``idx``, shape ``(n, 2, H, W)``.
+
+        Analytic with a ``jvp_fn`` (one call for the batch, or one per star if
+        the stars do not share the wavelength bins), central finite
+        differences otherwise.
+        """
+        if self._jvp_fn is None:
+            return self.finite_difference_jacobian(zeta, idx)
+        if self._shared_bins:
+            return self._run(self._jvp_fn, zeta, idx)[:, 1:]
+        return np.concatenate(
+            [
+                self._run(self._jvp_fn, zeta[i : i + 1], idx[i : i + 1])[:, 1:]
+                for i in range(len(idx))
+            ]
+        )
+
+    def finite_difference_jacobian(
+        self, zeta: np.ndarray, idx: np.ndarray
+    ) -> np.ndarray:
         """Return ``d psf / d zeta`` by central finite differences (4 renders)."""
         out = np.empty((len(idx), 2, self.output_dim, self.output_dim))
         for k in range(2):
@@ -538,6 +686,12 @@ class StarMatcher:
         )
         self._render_fn = _make_render_function(psf_model)
         self._oversampled_fn = _make_render_function(psf_model, oversampled=True)
+        self._jvp_fn = None
+        if self.config.jacobian == "analytic":
+            try:
+                self._jvp_fn = _make_jvp_function(psf_model)
+            except TypeError as err:
+                logger.warning("%s Using finite differences.", err)
 
     @property
     def simPSF(self):
@@ -563,6 +717,7 @@ class StarMatcher:
             fd_step=self.config.fd_step,
             render_fn=self._render_fn,
             oversampled_fn=self._oversampled_fn,
+            jvp_fn=self._jvp_fn,
         )
 
     def initial_offsets(self, sources: np.ndarray, masks: np.ndarray) -> np.ndarray:
