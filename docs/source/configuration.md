@@ -721,17 +721,31 @@ configures the matcher; every key is optional:
 inference:
   # ... fields above ...
   matching:
-    method: fast            # exact | fast
+    method: exact           # exact | fast
     anchors: 2              # fast: oversampled re-linearisations
     polish_max_iter: 3      # fast: exact iterations after the fast stage (0 = quick look)
     polish_tol_chi2: 1.0e-3 # fast: stop when the predicted chi2 decrease is below this
     max_iter: 25
     tol_chi2: 1.0e-3
-    fd_step: 1.0e-3         # micron, finite-difference step
+    jacobian: finite_difference  # finite_difference | analytic (exact d psf / d tip/tilt)
+    fd_step: 1.0e-3         # micron, step of the finite-difference Jacobian
     batch_size: 8           # stars rendered together (memory)
     init: auto              # auto | zero | moments
     compute_errors: true
 ```
+
+`exact` renders the full model at every iteration. `fast` first shifts a PSF
+computed once on the oversampled grid, then takes exact iterations to the same
+optimum. On a CPU it is about 1.8 times faster with the default Jacobian and
+1.4 times with `jacobian: analytic`.
+
+The exact Jacobian is by default computed by central finite differences (four
+renders), which work with any change to the model. `jacobian: analytic` uses a
+hand-written forward-mode derivative of the polychromatic PSF layer instead
+(three FFTs per wavelength for a batch of stars, about 2.5 times faster in
+exact mode on a CPU). It reproduces the layer's computation, so it must be
+updated with any change to the layer; models whose PSF layer is not a
+`TFBatchPolychromaticPSF` fall back to finite differences.
 
 The stamps must have the size the model renders (`output_dim` at the training
 `output_Q`), so do not override `output_Q`/`output_dim` for matching. The
