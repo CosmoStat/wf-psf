@@ -9,14 +9,18 @@ small ``physical_poly`` model.
 """
 
 import copy
+import logging
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import tensorflow as tf
 
 from wf_psf.inference.star_matching import (
     FourierShiftRenderer,
     MatchingConfig,
     StarMatcher,
+    ZernikeOffsetRenderer,
     _model_has_tip_tilt,
     estimate_shift_matrix,
     generate_matched_psf_models,
@@ -31,8 +35,9 @@ from wf_psf.utils.read_config import RecursiveNamespace
 # --------------------------------------------------------------------------- #
 def test_matching_config_defaults_and_mapping():
     cfg = MatchingConfig()
-    assert cfg.method == "fast" and cfg.anchors == 2 and cfg.polish_max_iter == 3
+    assert cfg.method == "exact" and cfg.anchors == 2 and cfg.polish_max_iter == 3
     assert cfg.polish_tol_chi2 == pytest.approx(1e-3)
+    assert cfg.jacobian == "analytic"
     assert MatchingConfig.from_mapping(None) == cfg
     assert MatchingConfig.from_mapping(cfg) is cfg
     cfg2 = MatchingConfig.from_mapping({"method": "exact", "batch_size": 4})
@@ -48,6 +53,7 @@ def test_matching_config_defaults_and_mapping():
     [
         ({"method": "adam"}, "method"),
         ({"init": "random"}, "init"),
+        ({"jacobian": "autodiff"}, "jacobian"),
         ({"anchors": 0}, "anchors"),
         ({"polish_max_iter": -1}, "polish_max_iter"),
         ({"tol_chi2": 0.0}, "tol_chi2"),
@@ -200,6 +206,89 @@ def test_fast_mode_agrees_with_exact_mode(exact_and_fast):
     # Tip/tilt index 1 moves columns, index 2 moves rows (positive scale).
     assert fast.shift_matrix[1, 0] > 1 and fast.shift_matrix[0, 1] > 1
     assert np.all(np.abs(np.diag(fast.shift_matrix)) < 0.1 * fast.shift_matrix[1, 0])
+
+
+# --------------------------------------------------------------------------- #
+# Analytic Jacobian (hand-written JVP)
+# --------------------------------------------------------------------------- #
+def _fd_errors(renderer, zeta, analytic, steps):
+    """Max |J_fd - J_analytic| / max |J_analytic| for each finite-difference step."""
+    idx, scale, errors = np.arange(len(zeta)), np.abs(analytic).max(), []
+    for step in steps:
+        renderer.fd_step = step
+        fd = renderer.finite_difference_jacobian(zeta, idx)
+        errors.append(np.abs(fd - analytic).max() / scale)
+    return errors
+
+
+def test_analytic_jacobian_matches_finite_differences(small_model, synthetic_stars):
+    model, params = small_model
+    renderer = StarMatcher(model, params)._renderer(POSITIONS, synthetic_stars[2])
+    idx = np.arange(3)
+    out = renderer._run(renderer._jvp_fn, ZETA_TRUE, idx)
+    psf = renderer.render(ZETA_TRUE, idx)
+    # Same forward model as the PSF layer, to float32 precision.
+    assert np.abs(out[:, 0] - psf).max() < 1e-6 * psf.max()
+    analytic = renderer.jacobian(ZETA_TRUE, idx)
+    np.testing.assert_array_equal(analytic, out[:, 1:])
+    coarse, fine = _fd_errors(renderer, ZETA_TRUE, analytic, (1e-2, 1e-3))
+    assert fine < 1e-3
+    assert coarse > 30 * fine  # central differences converge to it as step**2
+
+
+def test_analytic_jacobian_with_different_wavelength_bins(small_model, synthetic_stars):
+    """Stars that do not share the wavelength bins are differentiated one by one."""
+    model, params = small_model
+    shared = StarMatcher(model, params)._renderer(POSITIONS, synthetic_stars[2])
+    packed = shared._packed.numpy()
+    packed[1, :, 1] *= 1.03  # other wavelengths for the second star
+    renderer = ZernikeOffsetRenderer(
+        model,
+        tf.constant(POSITIONS),
+        tf.constant(packed),
+        jvp_fn=shared._jvp_fn,
+        render_fn=shared._render_fn,
+        oversampled_fn=shared._oversampled_fn,
+    )
+    assert shared._shared_bins and not renderer._shared_bins
+    analytic = renderer.jacobian(ZETA_TRUE, np.arange(3))
+    (error,) = _fd_errors(renderer, ZETA_TRUE, analytic, (1e-3,))
+    assert error < 1e-3
+    assert (
+        np.abs(analytic[1] - shared.jacobian(ZETA_TRUE, np.arange(3))[1]).max() > 1e-3
+    )
+
+
+def test_exact_mode_with_either_jacobian(small_model, synthetic_stars, exact_and_fast):
+    model, params = small_model
+    sources, icovs, seds = synthetic_stars
+    config = {"method": "exact", "batch_size": 2, "jacobian": "finite_difference"}
+    fd = StarMatcher(model, params, config).match(
+        sources, POSITIONS, seds, icovs=icovs, zeta_init=np.zeros((3, 2))
+    )
+    analytic = exact_and_fast["exact"]
+    assert fd.converged.all()
+    np.testing.assert_array_less(
+        np.abs(fd.zeta - analytic.zeta), 0.01 * analytic.sigma[:, 1:]
+    )
+    np.testing.assert_allclose(fd.chi2, analytic.chi2, rtol=1e-6)
+    np.testing.assert_allclose(fd.sigma, analytic.sigma, rtol=1e-3)
+
+
+def test_analytic_jacobian_falls_back_for_other_psf_layers(small_model, caplog):
+    model, params = small_model
+    stub = SimpleNamespace(
+        predict_opd=model.predict_opd,
+        zernike_maps=model.zernike_maps,
+        tf_batch_poly_PSF=lambda inputs: inputs[0],
+        obscurations=model.obscurations,
+        output_Q=model.output_Q,
+        output_dim=model.output_dim,
+    )
+    with caplog.at_level(logging.WARNING):
+        matcher = StarMatcher(stub, params)
+    assert matcher._jvp_fn is None
+    assert "Using finite differences" in caplog.text
 
 
 def test_stars_without_noise_model(small_model, synthetic_stars):
