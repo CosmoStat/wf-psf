@@ -126,7 +126,7 @@ class QualityControlPipeline:
 
         return rejection_policies
 
-    def _resolve_resources(self, provided_resources):
+    def _resolve_resources(self, provided_resources, dataset):
         """Resolve resources required by enabled quality metrics.
 
         Parameters
@@ -135,13 +135,16 @@ class QualityControlPipeline:
             Ready-to-use resources supplied by the pipeline caller, keyed by
             resource identifier.
 
+        dataset : Any
+            Dataset required to resolve resources.
+
         Returns
         -------
         dict[str, Any]
             Resolved resources required by enabled quality metrics.
         """
         resource_manager = Resources(self.config)
-        return resource_manager.resolve(provided_resources)
+        return resource_manager.resolve(provided_resources=provided_resources, dataset=dataset)
 
     def validate_configuration(self) -> None:
         """Validate internal consistency of a quality control configuration.
@@ -246,25 +249,60 @@ class QualityControlPipeline:
         -----
         The pipeline is expected to be invoked only when at least one quality metric is enabled in the quality control configuration.
         """
+        logger.info("Starting quality control pipeline.")
+
         resolved_resources = self._resolve_resources(
-            provided_resources=provided_resources
+            provided_resources=provided_resources, dataset=dataset
+        )
+
+        logger.debug(
+            "Resolved %d resource(s): %s",
+            len(resolved_resources),
+            sorted(resolved_resources),
         )
 
         context = QualityControlContext(dataset, resolved_resources)
 
         metrics = self._instantiate_metrics()
+        logger.info("Computing %d quality metric(s).", len(metrics))
 
-        metric_results = {
-            name: metric.compute(context) for name, metric in metrics.items()
-        }
+        metric_results = {}
+        for name, metric in metrics.items():
+            logger.debug("Computing quality metric '%s'.", name)
+            metric_results[name] = metric.compute(context)
+
+        logger.info("Completed quality metric computation.")
 
         rejection_policies = self._instantiate_rejection_policies()
+
+        if rejection_policies:
+            logger.info(
+                "Applying rejection policies %d.",
+                len(rejection_policies),
+            )
+        else:
+            logger.info("No rejection policies enabled; computing metrics only.")
 
         validity_masks = {}
         for name, policy in rejection_policies.items():
             diagnostic_identifier = self.config.rejection[name].diagnostic
+
+            logger.debug(
+                "Applying rejection policy '%s' using diagnostic '%s'.",
+                name,
+                diagnostic_identifier,
+            )
+
             diagnostic = metric_results[name][diagnostic_identifier]
-            validity_masks[name] = policy.apply(diagnostic)
+            validity_mask = policy.apply(diagnostic)
+            validity_masks[name] = validity_mask
+
+            logger.debug(
+                "Rejection policy '%s': %d / %d samples passed.",
+                name,
+                np.count_nonzero(validity_mask),
+                validity_mask.size,
+            )
 
         if validity_masks:
             # True indicates a valid sample. A sample is valid only if it passes
@@ -275,6 +313,16 @@ class QualityControlPipeline:
             metric_result = next(iter(metric_results.values()))
             diagnostic_result = next(iter(metric_result.values()))
             valid_mask = np.ones(diagnostic_result.shape, dtype=bool)
+
+        n_samples = valid_mask.size
+        n_valid = np.count_nonzero(valid_mask)
+
+        logger.info(
+            "Quality control complete: %d / %d samples passed (%d rejected).",
+            n_valid,
+            n_samples,
+            n_samples - n_valid,
+        )
 
         return QualityControlResult(
             metrics=metric_results,
