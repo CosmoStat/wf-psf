@@ -23,10 +23,12 @@ Two modes are available (:class:`MatchingConfig`):
     pooling), re-anchored ``anchors`` times. Exact iterations (at most
     ``polish_max_iter``) then converge to the exact-mode optimum.
 
-The exact Jacobian ``d psf / d zeta`` is analytic by default: a hand-written
-forward-mode derivative of the polychromatic PSF layer
-(:func:`_make_jvp_function`), three FFTs per wavelength. ``jacobian:
-finite_difference`` takes central finite differences instead (four renders).
+The exact Jacobian ``d psf / d zeta`` is by default a central finite
+difference (four renders), which works with any change to the model.
+``jacobian: analytic`` uses instead a hand-written forward-mode derivative of
+the polychromatic PSF layer (:func:`_make_jvp_function`), three FFTs per
+wavelength and about 2.5 times faster in exact mode on a CPU; it mirrors the
+layer, so it must follow any change to it.
 
 The returned stamps are always full-model renders. The model is used through
 its public attributes (:data:`_MODEL_HOOKS`); with ``interpolation_type: None``
@@ -108,11 +110,11 @@ class MatchingConfig:
         chi-square decrease predicted by a Gauss-Newton step. ``t`` means about
         ``sqrt(t)`` Fisher standard deviations from the optimum. Floored at
         ``CHI2_FLOAT32_FLOOR * chi2``.
-    jacobian : {"analytic", "finite_difference"}
-        Exact Jacobian ``d psf / d zeta``: hand-written forward-mode derivative
-        of the PSF layer (default), or central finite differences. Models whose
-        PSF layer is not a ``TFBatchPolychromaticPSF`` fall back to finite
-        differences.
+    jacobian : {"finite_difference", "analytic"}
+        Exact Jacobian ``d psf / d zeta``: central finite differences
+        (default), or the hand-written forward-mode derivative of the PSF
+        layer. With ``analytic``, models whose PSF layer is not a
+        ``TFBatchPolychromaticPSF`` fall back to finite differences.
     fd_step : float
         Central finite-difference step in microns, for ``jacobian:
         finite_difference``. Keep it small compared with the PSF core: at
@@ -138,7 +140,7 @@ class MatchingConfig:
     polish_tol_chi2: float = 1e-3
     max_iter: int = 25
     tol_chi2: float = 1e-3
-    jacobian: str = "analytic"
+    jacobian: str = "finite_difference"
     fd_step: float = 1e-3
     lambda_init: float = 1e-3
     batch_size: int = 8

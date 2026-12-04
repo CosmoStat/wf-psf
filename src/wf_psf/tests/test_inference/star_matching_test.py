@@ -37,7 +37,7 @@ def test_matching_config_defaults_and_mapping():
     cfg = MatchingConfig()
     assert cfg.method == "exact" and cfg.anchors == 2 and cfg.polish_max_iter == 3
     assert cfg.polish_tol_chi2 == pytest.approx(1e-3)
-    assert cfg.jacobian == "analytic"
+    assert cfg.jacobian == "finite_difference"
     assert MatchingConfig.from_mapping(None) == cfg
     assert MatchingConfig.from_mapping(cfg) is cfg
     cfg2 = MatchingConfig.from_mapping({"method": "exact", "batch_size": 4})
@@ -209,8 +209,11 @@ def test_fast_mode_agrees_with_exact_mode(exact_and_fast):
 
 
 # --------------------------------------------------------------------------- #
-# Analytic Jacobian (hand-written JVP)
+# Analytic Jacobian (hand-written JVP, `jacobian: analytic`)
 # --------------------------------------------------------------------------- #
+ANALYTIC = {"jacobian": "analytic"}
+
+
 def _fd_errors(renderer, zeta, analytic, steps):
     """Max |J_fd - J_analytic| / max |J_analytic| for each finite-difference step."""
     idx, scale, errors = np.arange(len(zeta)), np.abs(analytic).max(), []
@@ -223,7 +226,9 @@ def _fd_errors(renderer, zeta, analytic, steps):
 
 def test_analytic_jacobian_matches_finite_differences(small_model, synthetic_stars):
     model, params = small_model
-    renderer = StarMatcher(model, params)._renderer(POSITIONS, synthetic_stars[2])
+    renderer = StarMatcher(model, params, ANALYTIC)._renderer(
+        POSITIONS, synthetic_stars[2]
+    )
     idx = np.arange(3)
     out = renderer._run(renderer._jvp_fn, ZETA_TRUE, idx)
     psf = renderer.render(ZETA_TRUE, idx)
@@ -239,7 +244,9 @@ def test_analytic_jacobian_matches_finite_differences(small_model, synthetic_sta
 def test_analytic_jacobian_with_different_wavelength_bins(small_model, synthetic_stars):
     """Stars that do not share the wavelength bins are differentiated one by one."""
     model, params = small_model
-    shared = StarMatcher(model, params)._renderer(POSITIONS, synthetic_stars[2])
+    shared = StarMatcher(model, params, ANALYTIC)._renderer(
+        POSITIONS, synthetic_stars[2]
+    )
     packed = shared._packed.numpy()
     packed[1, :, 1] *= 1.03  # other wavelengths for the second star
     renderer = ZernikeOffsetRenderer(
@@ -262,12 +269,12 @@ def test_analytic_jacobian_with_different_wavelength_bins(small_model, synthetic
 def test_exact_mode_with_either_jacobian(small_model, synthetic_stars, exact_and_fast):
     model, params = small_model
     sources, icovs, seds = synthetic_stars
-    config = {"method": "exact", "batch_size": 2, "jacobian": "finite_difference"}
-    fd = StarMatcher(model, params, config).match(
+    config = {"method": "exact", "batch_size": 2, **ANALYTIC}
+    analytic = StarMatcher(model, params, config).match(
         sources, POSITIONS, seds, icovs=icovs, zeta_init=np.zeros((3, 2))
     )
-    analytic = exact_and_fast["exact"]
-    assert fd.converged.all()
+    fd = exact_and_fast["exact"]  # default: finite differences
+    assert analytic.converged.all()
     np.testing.assert_array_less(
         np.abs(fd.zeta - analytic.zeta), 0.01 * analytic.sigma[:, 1:]
     )
@@ -286,7 +293,7 @@ def test_analytic_jacobian_falls_back_for_other_psf_layers(small_model, caplog):
         output_dim=model.output_dim,
     )
     with caplog.at_level(logging.WARNING):
-        matcher = StarMatcher(stub, params)
+        matcher = StarMatcher(stub, params, ANALYTIC)
     assert matcher._jvp_fn is None
     assert "Using finite differences" in caplog.text
 
