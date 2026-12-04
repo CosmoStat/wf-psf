@@ -7,6 +7,7 @@ maps.
 
 :Authors: Jennifer Pollack <jennifer.pollack@cea.fr>
 """
+from __future__ import annotations
 
 from wf_psf.quality_control.context import QualityControlContext
 
@@ -84,7 +85,7 @@ class GoodnessOfFitMetric(QualityMetric):
             residuals=residuals,
             valid_pixels=valid_pixels,
             noise_sigma=noise_estimator.estimate_noise_batch(
-                images=observations, masks=masks
+                images=observations, masks=valid_pixels
             ),
             n_valid_pixels=n_valid_pixels,
         )
