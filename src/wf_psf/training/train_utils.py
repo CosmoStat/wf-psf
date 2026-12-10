@@ -19,6 +19,10 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Values of `training_hparams.loss` whose targets carry the masks
+# (images and masks stacked on the last axis).
+MASKED_LOSS_TYPES = ("mask_mse", "mask_mse_fitted_flux")
+
 
 class L1ParamScheduler(tf.keras.callbacks.Callback):
     """L1 rate scheduler that adjusts the L1 rate during training according to a specified schedule.
@@ -116,16 +120,96 @@ def masked_mse(
     )
 
 
+def masked_fitted_flux(
+    y_true: tf.Tensor, y_pred: tf.Tensor, mask: tf.Tensor
+) -> tf.Tensor:
+    """Return the least-squares flux of each prediction over the unmasked pixels.
+
+    For each star, the flux minimising
+    ``sum((1 - mask) * (y_true - flux * y_pred) ** 2)``:
+    ``flux = sum((1 - mask) * y_true * y_pred) / sum((1 - mask) * y_pred ** 2)``.
+    It is clipped at 0, and is 0 when the prediction has no flux on the
+    unmasked pixels, so such a star does not drive the model.
+
+    Parameters
+    ----------
+    y_true : tf.Tensor
+        Target images with shape (batch, height, width).
+    y_pred : tf.Tensor
+        Predicted images with shape (batch, height, width).
+    mask : tf.Tensor
+        Masks with shape (batch, height, width), same convention as
+        :func:`masked_mse`: ``1`` excludes the pixel, ``0`` includes it.
+
+    Returns
+    -------
+    tf.Tensor
+        Flux of each star, shape (batch,), in the dtype of ``y_pred``.
+    """
+    y_pred = tf.convert_to_tensor(y_pred)
+    y_true = tf.cast(y_true, y_pred.dtype)
+    visible = 1 - tf.cast(mask, y_pred.dtype)
+    numerator = tf.reduce_sum(visible * y_true * y_pred, axis=[1, 2])
+    denominator = tf.reduce_sum(visible * tf.square(y_pred), axis=[1, 2])
+    return tf.math.divide_no_nan(tf.maximum(numerator, 0), denominator)
+
+
+def masked_mse_fitted_flux(
+    y_true: tf.Tensor,
+    y_pred: tf.Tensor,
+    mask: tf.Tensor,
+    sample_weight: Optional[tf.Tensor] = None,
+) -> tf.Tensor:
+    """Compute the masked mean squared error after fitting one flux per star.
+
+    The prediction of each star is scaled by its least-squares flux over the
+    unmasked pixels (:func:`masked_fitted_flux`) before :func:`masked_mse`.
+    The loss then constrains the shape of the PSF, not its normalisation: a
+    star whose stamp was normalised over its unmasked pixels only (so that it
+    is ``1 / (1 - f)`` too bright there, with ``f`` its masked flux fraction)
+    is fitted exactly by the true PSF.
+
+    The flux is computed under ``tf.stop_gradient``. At the least-squares flux
+    the loss is stationary in the flux, so the gradient with respect to the
+    model parameters is the same as that of the loss with the flux profiled
+    out (variable projection).
+
+    Parameters
+    ----------
+    y_true : tf.Tensor
+        Target images with shape (batch, height, width).
+    y_pred : tf.Tensor
+        Predicted images with shape (batch, height, width).
+    mask : tf.Tensor
+        Masks with shape (batch, height, width): ``1`` excludes the pixel,
+        ``0`` includes it.
+    sample_weight : tf.Tensor, optional
+        Sample weights for each image in the batch, with shape (batch,).
+
+    Returns
+    -------
+    tf.Tensor
+        The mean squared error over the unmasked pixels, after flux fitting.
+    """
+    # Like keras.losses.Loss.__call__ (bypassed by these losses): work in the
+    # dtype of the prediction.
+    y_pred = tf.convert_to_tensor(y_pred)
+    y_true = tf.cast(y_true, y_pred.dtype)
+    mask = tf.cast(mask, y_pred.dtype)
+    flux = tf.stop_gradient(masked_fitted_flux(y_true, y_pred, mask))
+    return masked_mse(y_true, flux[:, None, None] * y_pred, mask, sample_weight)
+
+
 class MaskedMeanSquaredError(tf.keras.losses.Loss):
     """
     Computes the masked mean squared error (MSE) loss between predictions and targets.
 
     This loss function assumes that `y_true` has two components in the last axis:
     - `y_true[..., 0]`: the target values.
-    - `y_true[..., 1]`: a mask in [0, 1] where:
-        - `1` means the pixel is included in the loss.
-        - `0` means the pixel is ignored.
-        - Values in (0,1) are treated as weights for partial contribution.
+    - `y_true[..., 1]`: a mask in [0, 1], the dataset convention, where:
+        - `0` means the pixel is included in the loss.
+        - `1` means the pixel is ignored (masked).
+        - Values in (0,1) give the pixel a weight of ``1 - mask``.
     """
 
     def __init__(self, name: str = "masked_mean_squared_error", **kwargs):
@@ -280,6 +364,95 @@ class MaskedMeanSquaredErrorMetric(tf.keras.metrics.Metric):
         """
         self.total_loss.assign(0.0)
         self.batch_count.assign(0.0)
+
+
+class MaskedMeanSquaredErrorFittedFlux(MaskedMeanSquaredError):
+    """Masked MSE loss after fitting one flux per star.
+
+    Same inputs as :class:`MaskedMeanSquaredError` (``y_true[..., 0]`` the
+    targets, ``y_true[..., 1]`` the masks, ``1`` = excluded pixel); the loss is
+    :func:`masked_mse_fitted_flux`. Selected with ``loss: mask_mse_fitted_flux``.
+    """
+
+    def __init__(self, name: str = "masked_mean_squared_error_fitted_flux", **kwargs):
+        """Initialize the loss.
+
+        Parameters
+        ----------
+        name : str, optional
+            Name of the loss. It starts with ``masked_`` so that the training
+            loop splits images and masks (see ``_resolve_training_outputs``).
+        **kwargs : dict
+            Additional keyword arguments passed to `tf.keras.losses.Loss`.
+        """
+        super().__init__(name=name, **kwargs)
+
+    def call(
+        self,
+        y_true: tf.Tensor,
+        y_pred: tf.Tensor,
+        sample_weight: Optional[tf.Tensor] = None,
+    ) -> tf.Tensor:
+        """Compute the loss.
+
+        Parameters
+        ----------
+        y_true : tf.Tensor
+            Tensor of shape (batch, height, width, 2): targets and masks.
+        y_pred : tf.Tensor
+            Tensor of shape (batch, height, width): predictions.
+        sample_weight : tf.Tensor, optional
+            Per-sample weights of shape (batch,).
+
+        Returns
+        -------
+        tf.Tensor
+            Scalar loss.
+        """
+        return masked_mse_fitted_flux(
+            y_true[..., 0], y_pred, y_true[..., 1], sample_weight
+        )
+
+
+class MaskedMeanSquaredErrorFittedFluxMetric(MaskedMeanSquaredErrorMetric):
+    """Batch-averaged :func:`masked_mse_fitted_flux`, as a Keras metric."""
+
+    def __init__(
+        self, name: str = "masked_mean_squared_error_fitted_flux", **kwargs
+    ) -> None:
+        """Initialize the metric.
+
+        Parameters
+        ----------
+        name : str, optional
+            The name of the metric instance.
+        **kwargs : additional keyword arguments
+            Additional arguments passed to the parent class initializer.
+        """
+        super().__init__(name=name, **kwargs)
+
+    def update_state(
+        self,
+        y_true: tf.Tensor,
+        y_pred: tf.Tensor,
+        sample_weight: Optional[tf.Tensor] = None,
+    ) -> None:
+        """Accumulate the loss of one batch.
+
+        Parameters
+        ----------
+        y_true : tf.Tensor
+            Tensor of shape (batch, height, width, 2): targets and masks.
+        y_pred : tf.Tensor
+            Tensor of shape (batch, height, width): predictions.
+        sample_weight : tf.Tensor, optional
+            Per-sample weights of shape (batch,).
+        """
+        loss = masked_mse_fitted_flux(
+            y_true[..., 0], y_pred, y_true[..., 1], sample_weight
+        )
+        self.total_loss.assign_add(loss)
+        self.batch_count.assign_add(1.0)
 
 
 def l1_schedule_rule(epoch_n: int, l1_rate: float) -> float:
