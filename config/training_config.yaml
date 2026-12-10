@@ -145,7 +145,10 @@ training:
     batch_size: 32
 
     # Loss function used during training.
-    # Options: 'mask_mse' (Masked Mean Squared Error) and 'mse' (Mean Squared Error).
+    # Options: 'mask_mse' (Masked Mean Squared Error), 'mask_mse_fitted_flux'
+    # (masked MSE after fitting one flux per star: constrains the PSF shape, not
+    # the stamp normalisation; for stamps normalised over their unmasked pixels)
+    # and 'mse' (Mean Squared Error).
     # Default: 'mask_mse'. Choose 'mse' if the dataset does not include a mask.
     loss: mask_mse
 
