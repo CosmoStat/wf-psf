@@ -12,6 +12,7 @@ from typing import Any
 import time
 from wf_psf.psf_models import psf_models
 from wf_psf.metrics import metrics as wf_metrics
+from wf_psf.training.train_utils import MASKED_LOSS_TYPES
 import logging
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ class MetricsParamsHandler:
         logger.info("Computing polychromatic metrics at low resolution.")
 
         # Check if testing predictions should be masked
-        mask = self.trained_model.training_hparams.loss == "mask_mse"
+        mask = self.trained_model.training_hparams.loss in MASKED_LOSS_TYPES
 
         # Compute metrics
         rmse, rel_rmse, std_rmse, std_rel_rmse = wf_metrics.compute_poly_metric(
