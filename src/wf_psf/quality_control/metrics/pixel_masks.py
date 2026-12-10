@@ -75,14 +75,16 @@ class PixelMaskMetric(QualityMetric):
         Raises
         ------
         ValueError
-            If the configured aperture centre is not recognised.
+            If the configured aperture centre is not recognised, or if ``centroid`` is configured and the dataset has no valid ``star_centres``.
 
-
+        Notes
+        -----
+        ``stamp_centre`` depends only on the stamp size. ``centroid`` centres the aperture on each star, read from ``dataset.star_centres``: the star centres in stamp pixel coordinates, as ``(x, y)`` = (column, row). ``dataset.positions`` cannot be used: it holds focal-plane positions. A NaN centre gives an empty aperture, hence NaN diagnostics.
         """
         centre = self.params["aperture"]["centre"]
 
         if centre == "centroid":
-            return context.dataset.positions
+            return self._get_star_centres(context)
 
         if centre == "stamp_centre":
             ny, nx = context.dataset.masks.shape[-2:]
@@ -92,6 +94,43 @@ class PixelMaskMetric(QualityMetric):
             )
 
         raise ValueError(f"Unknown aperture centre: '{centre}'.")
+
+    def _get_star_centres(self, context: QualityControlContext) -> np.ndarray:
+        """Return each star's centre in its stamp, for ``centre: centroid``.
+
+        The centre of the star itself (e.g. its centroid), not the centre of
+        the stamp: ``(x, y)`` = (column, row), 0-based stamp pixels.
+
+        Raises
+        ------
+        ValueError
+            If ``dataset.star_centres`` is missing, is not of shape ``(n_samples, 2)``, or has finite centres outside the stamp (e.g. focal-plane positions).
+        """
+        centres = getattr(context.dataset, "star_centres", None)
+        if centres is None:
+            raise ValueError(
+                "Aperture centre 'centroid' needs dataset.star_centres: the star "
+                "centres in stamp pixel coordinates, shape (n_samples, 2)."
+            )
+
+        centres = np.asarray(centres, dtype=float)
+        n_samples, ny, nx = context.dataset.masks.shape
+        if centres.shape != (n_samples, 2):
+            raise ValueError(
+                f"star_centres must have shape ({n_samples}, 2), got {centres.shape}."
+            )
+
+        with np.errstate(invalid="ignore"):
+            outside = (np.abs(centres[:, 0] - (nx - 1) / 2) > nx / 2) | (
+                np.abs(centres[:, 1] - (ny - 1) / 2) > ny / 2
+            )
+        if np.any(outside):
+            raise ValueError(
+                f"{np.sum(outside)} star centres lie outside the {ny}x{nx} "
+                "stamp; they must be pixel coordinates, not focal-plane positions."
+            )
+
+        return centres
 
     def _get_aperture_radius(self) -> float:
         """Return the configured aperture radius in pixels.
