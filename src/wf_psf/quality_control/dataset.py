@@ -42,6 +42,7 @@ _KNOWN_FIELDS = (
     "icovs",
     "norm_factor",
     "is_training",
+    "star_centres",
 )
 # Candidate names of the source images, in order of preference.
 _SOURCE_FIELD_CANDIDATES = ("sources", "images")
@@ -74,6 +75,11 @@ class QualityControlDataset:
         Per-sample normalisation factors (raw stamp = ``sources * norm_factor``).
     is_training : np.ndarray, optional
         Boolean array, ``True`` for samples used in training.
+    star_centres : np.ndarray, optional
+        Star centres in stamp pixel coordinates, shape ``(n, 2)``: ``(x, y)``
+        = (column, row), 0-based, integer values at pixel centres. Read by the
+        ``pixel_mask`` metric for ``centre: centroid`` (e.g.
+        :meth:`~wf_psf.inference.star_matching.MatchingResult.star_centres`).
     extras : dict[str, np.ndarray]
         Other per-sample arrays of the input (e.g. catalogue columns).
     metadata : Any, optional
@@ -88,6 +94,7 @@ class QualityControlDataset:
     icov_status: np.ndarray | None = None
     norm_factor: np.ndarray | None = None
     is_training: np.ndarray | None = None
+    star_centres: np.ndarray | None = None
     extras: dict[str, np.ndarray] = field(default_factory=dict)
     metadata: Any = None
 
@@ -129,6 +136,7 @@ class QualityControlDataset:
             icov_status=take(self.icov_status),
             norm_factor=take(self.norm_factor),
             is_training=take(self.is_training),
+            star_centres=take(self.star_centres),
             extras={k: v[selection] for k, v in self.extras.items()},
         )
 
@@ -303,6 +311,7 @@ def build_quality_control_dataset(
         icov_status=icov_status,
         norm_factor=norm_factor,
         is_training=is_training,
+        star_centres=per_sample("star_centres"),
         extras=extras,
         metadata=metadata or None,
     )
