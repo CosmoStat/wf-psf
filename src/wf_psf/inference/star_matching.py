@@ -612,6 +612,33 @@ class MatchingResult:
             out.pop("shift_matrix")
         return out
 
+    def star_centres(self) -> np.ndarray:
+        """Return the centre of each star in its stamp, in stamp pixels.
+
+        The centroid of the matched model: its first moment over the whole
+        stamp (the flux cancels). The stamp is the noise-free model, so masked
+        pixels do not bias it, unlike a centroid of the data. Unfitted stars
+        get the centroid of their unit-flux model at ``zeta_init``.
+
+        Returns
+        -------
+        np.ndarray
+            Shape ``(n, 2)``: ``(x, y)`` = (column, row), 0-based, integer
+            values at pixel centres (the convention of the ``pixel_mask``
+            metric's ``centroid`` aperture, read from
+            ``QualityControlDataset.star_centres``). NaN for a stamp
+            without net flux.
+        """
+        stamps = np.asarray(self.stamps, dtype=np.float64)
+        ny, nx = stamps.shape[-2:]
+        total = stamps.sum(axis=(1, 2))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x = stamps.sum(axis=1) @ np.arange(nx) / total
+            y = stamps.sum(axis=2) @ np.arange(ny) / total
+        centres = np.stack([x, y], axis=-1)
+        centres[~np.isfinite(total) | (total == 0)] = np.nan
+        return centres
+
 
 def _model_has_tip_tilt(psf_model, model_params) -> bool:
     """Return True if the model already holds each star's moment-based tip/tilt.
