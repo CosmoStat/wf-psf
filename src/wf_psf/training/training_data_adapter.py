@@ -6,6 +6,7 @@ Author(s): Jennifer Pollack <jennifer.pollack@cea.fr>
 """
 
 from wf_psf.data.data_adapter import DataAdapter
+from wf_psf.training.train_utils import MASKED_LOSS_TYPES
 import tensorflow as tf
 import logging
 
@@ -65,14 +66,14 @@ class TrainingDataAdapter:
         if sources is None:
             raise ValueError(f"Missing sources for {split} targets.")
 
-        if self.loss_type == "mask_mse":
+        if self.loss_type in MASKED_LOSS_TYPES:
             logger.info(
                 f"Stacking sources and masks for {split} (data preparation phase)..."
             )
 
             masks = data.get("masks")
             if masks is None:
-                raise ValueError(f"mask_mse requires masks for {split}.")
+                raise ValueError(f"{self.loss_type} requires masks for {split}.")
 
             return tf.stack([sources, masks], axis=-1)
 
