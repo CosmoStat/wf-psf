@@ -251,6 +251,10 @@ def test_calculate_sample_weights_uses_noise_estimator_batch():
             train_utils.MaskedMeanSquaredError(),
             train_utils.MaskedMeanSquaredErrorMetric(),
         ),
+        (
+            train_utils.MaskedMeanSquaredErrorFittedFlux(),
+            train_utils.MaskedMeanSquaredErrorFittedFluxMetric(),
+        ),
     ],
 )
 @pytest.mark.parametrize("sample_weight", [None, np.random.randn(10)])
@@ -380,7 +384,7 @@ def test_general_train_cycle_handles_cycle_def(
     if non_param_train:
         expected_calls.append(call(param_bool=False, nonparam_bool=True))
 
-    mock_model.set_trainable_layers.asserFootert_has_calls(expected_calls, any_order=False)
+    mock_model.set_trainable_layers.assert_has_calls(expected_calls, any_order=False)
 
 
 def test_general_train_cycle_resolves_images_and_masks_for_masked_loss(
@@ -584,3 +588,188 @@ def test_general_train_cycle_with_callbacks(
             assert call_args["cycle_part"] == cycle_part
             assert call_args["epochs"] == epochs
             assert call_args["callbacks"] == callbacks
+
+
+# ---- Masked MSE with a fitted flux per star (loss: mask_mse_fitted_flux) ----
+
+
+def _gaussian_stamps(n_stars=4, size=16, seed=0):
+    """Return normalised Gaussian PSFs (n, size, size) with random widths/centres."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:size, :size].astype(np.float64)
+    stamps = []
+    for _ in range(n_stars):
+        cx, cy = rng.uniform(size / 2 - 1.5, size / 2 + 0.5, 2)
+        sigma = rng.uniform(1.2, 2.5)
+        psf = np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2 * sigma**2))
+        stamps.append(psf / psf.sum())
+    return np.stack(stamps)
+
+
+def _random_masks(shape, fraction=0.2, seed=1):
+    """Return binary masks (1 = excluded pixel) with the given masked fraction."""
+    rng = np.random.default_rng(seed)
+    return (rng.random(shape) < fraction).astype(np.float64)
+
+
+def test_masked_fitted_flux_matches_closed_form():
+    """The flux is sum(v y p) / sum(v p^2) over unmasked pixels (v = 1 - mask)."""
+    rng = np.random.default_rng(2)
+    y_pred = _gaussian_stamps()
+    y_true = 1.7 * y_pred + 1e-3 * rng.standard_normal(y_pred.shape)
+    mask = _random_masks(y_pred.shape)
+
+    flux = train_utils.masked_fitted_flux(y_true, y_pred, mask).numpy()
+
+    visible = 1 - mask
+    expected = (visible * y_true * y_pred).sum(axis=(1, 2)) / (visible * y_pred**2).sum(
+        axis=(1, 2)
+    )
+    assert flux.shape == (y_pred.shape[0],)
+    np.testing.assert_allclose(flux, expected, rtol=1e-12)
+
+
+def test_masked_fitted_flux_is_clipped_and_zero_without_visible_flux():
+    """A negative least-squares flux is clipped to 0, and a prediction with no
+    flux on the unmasked pixels gets 0 instead of NaN."""
+    y_pred = _gaussian_stamps(n_stars=2)
+    y_true = y_pred.copy()
+    y_true[0] *= -1.0  # anti-correlated target: least-squares flux < 0
+    mask = np.zeros_like(y_pred)
+    mask[1] = 1.0  # every pixel of the second star is masked
+
+    flux = train_utils.masked_fitted_flux(y_true, y_pred, mask).numpy()
+
+    np.testing.assert_array_equal(flux, [0.0, 0.0])
+
+
+def test_masked_mse_fitted_flux_is_zero_for_true_psf_on_renormalised_stamp():
+    """A stamp normalised to unit sum over its unmasked pixels is 1/(1 - f) too
+    bright there. masked_mse penalises the true PSF for it; the fitted-flux loss
+    does not."""
+    psf = _gaussian_stamps()
+    mask = _random_masks(psf.shape, fraction=0.3)
+    visible = 1 - mask
+    y_true = visible * psf / (visible * psf).sum(axis=(1, 2), keepdims=True)
+
+    assert train_utils.masked_mse(y_true, psf, mask).numpy() > 0
+    np.testing.assert_allclose(
+        train_utils.masked_mse_fitted_flux(y_true, psf, mask).numpy(),
+        0.0,
+        atol=1e-20,
+    )
+
+
+@pytest.mark.parametrize("sample_weight", [None, np.array([0.5, 2.0, 0.0, 1.0])])
+def test_masked_mse_fitted_flux_equals_masked_mse_of_scaled_prediction(sample_weight):
+    """The loss is masked_mse of the prediction scaled by its fitted flux,
+    including the per-sample weights."""
+    rng = np.random.default_rng(3)
+    y_pred = _gaussian_stamps()
+    y_true = 2.0 * y_pred + 1e-3 * rng.standard_normal(y_pred.shape)
+    mask = _random_masks(y_pred.shape)
+    flux = train_utils.masked_fitted_flux(y_true, y_pred, mask).numpy()
+
+    loss = train_utils.masked_mse_fitted_flux(y_true, y_pred, mask, sample_weight)
+    expected = train_utils.masked_mse(
+        y_true, flux[:, None, None] * y_pred, mask, sample_weight
+    )
+
+    np.testing.assert_allclose(loss.numpy(), expected.numpy(), rtol=1e-12)
+
+
+def test_masked_mse_fitted_flux_is_invariant_to_prediction_scale():
+    """Only the shape of the prediction matters, not its normalisation."""
+    rng = np.random.default_rng(4)
+    y_pred = _gaussian_stamps()
+    y_true = y_pred + 1e-3 * rng.standard_normal(y_pred.shape)
+    mask = _random_masks(y_pred.shape)
+
+    reference = train_utils.masked_mse_fitted_flux(y_true, y_pred, mask).numpy()
+    for scale in (0.1, 3.0, 50.0):
+        np.testing.assert_allclose(
+            train_utils.masked_mse_fitted_flux(y_true, scale * y_pred, mask).numpy(),
+            reference,
+            rtol=1e-10,
+        )
+
+
+def test_masked_mse_fitted_flux_gradient_equals_profiled_loss_gradient():
+    """With the flux under stop_gradient, the gradient equals that of the loss
+    with the flux profiled out (the flux derivative term vanishes at the
+    least-squares flux)."""
+    rng = np.random.default_rng(5)
+    psf = _gaussian_stamps()
+    y_true = psf + 1e-3 * rng.standard_normal(psf.shape)
+    mask = _random_masks(psf.shape)
+    y_pred = tf.Variable(psf * rng.uniform(0.8, 1.2, psf.shape))
+
+    with tf.GradientTape() as tape:
+        loss = train_utils.masked_mse_fitted_flux(y_true, y_pred, mask)
+    grad_stopped = tape.gradient(loss, y_pred).numpy()
+
+    with tf.GradientTape() as tape:
+        flux = train_utils.masked_fitted_flux(y_true, y_pred, mask)
+        profiled = train_utils.masked_mse(y_true, flux[:, None, None] * y_pred, mask)
+    grad_profiled = tape.gradient(profiled, y_pred).numpy()
+
+    np.testing.assert_allclose(loss.numpy(), profiled.numpy(), rtol=1e-12)
+    np.testing.assert_allclose(
+        grad_stopped, grad_profiled, rtol=1e-8, atol=1e-12 * np.abs(grad_profiled).max()
+    )
+
+
+def test_masked_mse_fitted_flux_accepts_mixed_dtypes():
+    """float32 targets and masks with a float64 prediction (or the reverse) work,
+    in the prediction's dtype, as with a Keras loss."""
+    y_pred = _gaussian_stamps()
+    y_true = (1.2 * y_pred).astype(np.float32)
+    mask = _random_masks(y_pred.shape).astype(np.float32)
+
+    loss64 = train_utils.masked_mse_fitted_flux(y_true, y_pred, mask)
+    loss32 = train_utils.masked_mse_fitted_flux(
+        y_true.astype(np.float64), y_pred.astype(np.float32), mask
+    )
+
+    assert loss64.dtype == tf.float64 and loss32.dtype == tf.float32
+    np.testing.assert_allclose(loss64.numpy(), 0.0, atol=1e-12)
+    np.testing.assert_allclose(loss32.numpy(), 0.0, atol=1e-10)
+
+
+def test_masked_mean_squared_error_fitted_flux_loss_unpacks_targets_and_masks():
+    """The Keras loss reads targets and masks from the stacked y_true, and its
+    name starts with "masked_" so the training loop splits the outputs."""
+    rng = np.random.default_rng(6)
+    y_pred = _gaussian_stamps()
+    y_true = 1.3 * y_pred + 1e-3 * rng.standard_normal(y_pred.shape)
+    mask = _random_masks(y_pred.shape)
+    stacked = tf.stack([y_true, mask], axis=-1)
+    loss_fn = train_utils.MaskedMeanSquaredErrorFittedFlux()
+
+    np.testing.assert_allclose(
+        loss_fn(stacked, y_pred).numpy(),
+        train_utils.masked_mse_fitted_flux(y_true, y_pred, mask).numpy(),
+        rtol=1e-12,
+    )
+
+    images, valid = train_utils._resolve_training_outputs(stacked, loss_fn.name)
+    np.testing.assert_array_equal(images, y_true)
+    np.testing.assert_array_equal(valid, mask == 0)
+
+
+def test_masked_mean_squared_error_fitted_flux_metric_averages_batches():
+    """The metric is the mean of the per-batch losses and resets to empty."""
+    rng = np.random.default_rng(7)
+    metric = train_utils.MaskedMeanSquaredErrorFittedFluxMetric()
+    assert metric.name.startswith("masked_")
+    losses = []
+    for seed in (10, 11):
+        y_pred = _gaussian_stamps(seed=seed).astype(np.float32)
+        y_true = (y_pred + 1e-3 * rng.standard_normal(y_pred.shape)).astype(np.float32)
+        mask = _random_masks(y_pred.shape, seed=seed).astype(np.float32)
+        metric.update_state(tf.stack([y_true, mask], axis=-1), y_pred)
+        losses.append(train_utils.masked_mse_fitted_flux(y_true, y_pred, mask).numpy())
+
+    np.testing.assert_allclose(metric.result().numpy(), np.mean(losses), rtol=1e-5)
+    metric.reset_state()
+    assert metric.batch_count.numpy() == 0
