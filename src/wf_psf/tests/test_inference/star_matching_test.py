@@ -19,6 +19,7 @@ import tensorflow as tf
 from wf_psf.inference.star_matching import (
     FourierShiftRenderer,
     MatchingConfig,
+    MatchingResult,
     StarMatcher,
     ZernikeOffsetRenderer,
     _model_has_tip_tilt,
@@ -123,6 +124,41 @@ def test_model_has_tip_tilt_rule():
     assert not _model_has_tip_tilt(Stub({"positions": 1}), on)
     assert not _model_has_tip_tilt(Stub({"positions": 1, "sources": 1}), off)
     assert not _model_has_tip_tilt(object(), on)
+
+
+def test_matching_result_star_centres():
+    """First moment of each matched stamp as (x, y) = (column, row); the flux
+    cancels; NaN for a stamp without net flux."""
+    yy, xx = np.mgrid[:32, :32].astype(float)
+    star = np.exp(-((xx - 16.4) ** 2 + (yy - 15.3) ** 2) / (2 * 1.5**2))
+    stamps = np.stack(
+        [star, -2.0 * star, np.zeros_like(star), np.full_like(star, np.nan)]
+    )
+    n = len(stamps)
+    nan = np.full(n, np.nan)
+    result = MatchingResult(
+        stamps=stamps,
+        flux=nan,
+        zeta=np.zeros((n, 2)),
+        zeta_init=np.zeros((n, 2)),
+        chi2=nan,
+        n_valid=np.zeros(n, dtype=int),
+        dof=nan,
+        reduced_chi2=nan,
+        p_value=nan,
+        sigma=np.zeros((n, 3)),
+        n_iter=np.zeros(n, dtype=int),
+        converged=np.ones(n, dtype=bool),
+        fitted=np.ones(n, dtype=bool),
+        noise_model=np.ones(n, dtype=bool),
+        method="exact",
+    )
+
+    centroids = result.star_centres()
+
+    assert centroids.shape == (n, 2)
+    np.testing.assert_allclose(centroids[:2], [[16.4, 15.3]] * 2, atol=1e-9)
+    assert np.isnan(centroids[2:]).all()
 
 
 def test_matcher_rejects_models_without_hooks():
