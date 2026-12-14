@@ -42,7 +42,7 @@ def params_factory():
             "stamp_centre",
             np.ones((PSFDataset().n_src, 2)) * (PSFDataset().n_pix - 1) / 2,
         ),
-        ("centroid", PSFDataset().positions),
+        ("centroid", PSFDataset().star_centres),
     ],
 )
 def test_get_centres_stamp_valid(centre, expected, context, params_factory):
@@ -127,7 +127,7 @@ def test_get_aperture_radius_invalid(radius, params_factory):
 
 
 @pytest.mark.parametrize(
-    "centre, radius, positions, expected_mask",
+    "centre, radius, star_centres, expected_mask",
     [
         (
             "stamp_centre",
@@ -157,7 +157,7 @@ def test_get_aperture_radius_invalid(radius, params_factory):
     ],
 )
 def test_get_aperture_mask_valid(
-    centre, radius, positions, expected_mask, params_factory, dataset_factory
+    centre, radius, star_centres, expected_mask, params_factory, dataset_factory
 ):
     aperture_params = {
         "type": "circular",
@@ -168,8 +168,8 @@ def test_get_aperture_mask_valid(
     dataset = dataset_factory(n_src=1, n_pix=5)
     context = QualityControlContext(dataset=dataset)
 
-    if positions is not None:
-        context.dataset.positions = positions
+    if star_centres is not None:
+        context.dataset.star_centres = star_centres
 
     pixel_mask = PixelMaskMetric(params=params_factory(aperture_params))
     aperture = pixel_mask._get_aperture_mask(context)
@@ -178,7 +178,7 @@ def test_get_aperture_mask_valid(
 
 
 @pytest.mark.parametrize(
-    "centre, radius, positions, masks, expected",
+    "centre, radius, star_centres, masks, expected",
     [
         (
             "stamp_centre",
@@ -237,7 +237,7 @@ def test_get_aperture_mask_valid(
     ],
 )
 def test_compute_aperture_masked_pixel_stats_valid(
-    centre, radius, positions, masks, expected, params_factory, dataset_factory
+    centre, radius, star_centres, masks, expected, params_factory, dataset_factory
 ):
     aperture_params = {
         "type": "circular",
@@ -248,8 +248,8 @@ def test_compute_aperture_masked_pixel_stats_valid(
     dataset = dataset_factory(n_src=1, n_pix=5)
     context = QualityControlContext(dataset=dataset)
 
-    if positions is not None:
-        context.dataset.positions = positions
+    if star_centres is not None:
+        context.dataset.star_centres = star_centres
 
     if masks is not None:
         context.dataset.masks = masks
@@ -292,7 +292,7 @@ def test_compute_aperture_masked_pixel_stats_empty_centroid_aperture(
         "unit": "pixel",
     }
     dataset = dataset_factory(n_src=3, n_pix=32)
-    dataset.positions = np.array([[0.1, 0.1], [13.4, 13.4], [15, 15]])
+    dataset.star_centres = np.array([[0.1, 0.1], [13.4, 13.4], [15, 15]])
     context = QualityControlContext(dataset=dataset)
 
     pixel_mask = PixelMaskMetric(params=params_factory(aperture_params))
@@ -308,6 +308,92 @@ def test_compute_aperture_masked_pixel_stats_empty_centroid_aperture(
 
     np.testing.assert_array_equal(n_aperture_masked_pixels, np.array([0, np.nan, 0]))
     np.testing.assert_array_equal(aperture_masked_fraction, np.array([0, np.nan, 0]))
+
+
+def _centroid_params(params_factory, radius=1):
+    return params_factory(
+        {"type": "circular", "centre": "centroid", "radius": radius, "unit": "pixel"}
+    )
+
+
+def test_get_centres_centroid_ignores_focal_plane_positions(
+    params_factory, dataset_factory
+):
+    """The centroid aperture uses the star centres, never dataset.positions."""
+    dataset = dataset_factory(n_src=2, n_pix=32)
+    dataset.positions = np.array([[120.3, -45.2], [-80.1, 133.7]])  # mm
+    dataset.star_centres = np.array([[16.4, 16.6], [15.2, 16.9]])
+    context = QualityControlContext(dataset=dataset)
+
+    centres = PixelMaskMetric(params=_centroid_params(params_factory))._get_centres(
+        context
+    )
+
+    np.testing.assert_array_equal(centres, dataset.star_centres)
+
+
+def test_get_centres_centroid_requires_star_centres(params_factory, dataset_factory):
+    dataset = dataset_factory(n_src=2, n_pix=32)
+    dataset.star_centres = None
+    context = QualityControlContext(dataset=dataset)
+
+    with pytest.raises(ValueError, match="needs dataset.star_centres"):
+        PixelMaskMetric(params=_centroid_params(params_factory))._get_centres(context)
+
+
+def test_get_centres_centroid_rejects_wrong_shape(params_factory, dataset_factory):
+    dataset = dataset_factory(n_src=2, n_pix=32)
+    dataset.star_centres = np.full((3, 2), 16.0)
+    context = QualityControlContext(dataset=dataset)
+
+    with pytest.raises(ValueError, match=r"must have shape \(2, 2\)"):
+        PixelMaskMetric(params=_centroid_params(params_factory))._get_centres(context)
+
+
+@pytest.mark.parametrize(
+    "centroid",
+    [(120.3, -45.2), (-0.6, 16.0), (16.0, 31.6), (32.0, 16.0)],
+)
+def test_get_centres_centroid_rejects_centres_outside_the_stamp(
+    centroid, params_factory, dataset_factory
+):
+    """Centres off the stamp (e.g. focal-plane positions in mm) are an error,
+    not a silently empty aperture."""
+    dataset = dataset_factory(n_src=2, n_pix=32)
+    dataset.star_centres = np.array([[16.0, 16.0], centroid])
+    context = QualityControlContext(dataset=dataset)
+
+    with pytest.raises(ValueError, match="1 star centres lie outside"):
+        PixelMaskMetric(params=_centroid_params(params_factory))._get_centres(context)
+
+
+def test_get_centres_centroid_accepts_the_stamp_edges(params_factory, dataset_factory):
+    dataset = dataset_factory(n_src=2, n_pix=32)
+    dataset.star_centres = np.array([[-0.5, -0.5], [31.5, 31.5]])
+    context = QualityControlContext(dataset=dataset)
+
+    centres = PixelMaskMetric(params=_centroid_params(params_factory))._get_centres(
+        context
+    )
+
+    np.testing.assert_array_equal(centres, dataset.star_centres)
+
+
+def test_compute_aperture_masked_pixel_stats_nan_centroid(
+    params_factory, dataset_factory
+):
+    """A star without a centre gets NaN diagnostics, so a threshold rejects it."""
+    dataset = dataset_factory(n_src=2, n_pix=5)
+    dataset.star_centres = np.array([[2.0, 2.0], [np.nan, np.nan]])
+    dataset.masks[:, 2, 2] = True
+    context = QualityControlContext(dataset=dataset)
+    pixel_mask = PixelMaskMetric(params=_centroid_params(params_factory))
+
+    with pytest.warns(RuntimeWarning, match="contains no pixels"):
+        n_masked, fraction = pixel_mask._compute_aperture_masked_pixel_stats(context)
+
+    np.testing.assert_array_equal(n_masked, [1, np.nan])
+    np.testing.assert_allclose(fraction, [1 / 5, np.nan])
 
 
 def test_compute(params_factory, dataset_factory):

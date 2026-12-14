@@ -74,6 +74,53 @@ def test_compute_exposes_the_matching_statistics():
     assert all(v.dtype == float for v in out.values())
 
 
+def test_model_flux_masked_fraction():
+    """Fraction of the matched model's flux on masked pixels, NaN for an empty model."""
+    result = _matching_result()
+    stamps = np.zeros((4, 32, 32))
+    stamps[:3, 15:17, 15:17] = 1.0  # 4 core pixels of equal flux
+    stamps[:3, 0, 0] = 4.0  # as much flux again in a corner
+    result.stamps = 2.5 * stamps  # the flux scale cancels
+    dataset = PSFDataset(n_src=4)
+    dataset.masks[1, 15, 15] = True  # 1/8 of the flux
+    dataset.masks[2, 15:17, 15:17] = True  # the whole core: 1/2
+    ctx = QualityControlContext(dataset, {DEFAULT_RESOURCE: result})
+    out = MatchedGoodnessOfFitMetric({}).compute(ctx)["model_flux_masked_fraction"]
+    np.testing.assert_allclose(out[:3], [0.0, 0.125, 0.5])
+    assert np.isnan(out[3])  # model stamp sums to zero
+
+
+def test_snr_and_relative_model_error():
+    """Optimal S/N over usable pixels; excess chi-square relative to it."""
+    reduced = (1.1, 2.5, 0.9, np.nan)
+    result = _matching_result(reduced=reduced)
+    stamps = np.zeros((4, 32, 32))
+    stamps[:, 15:17, 15:17] = 3.0  # 4 core pixels
+    result.stamps = stamps
+    dataset = PSFDataset(n_src=4)
+    dataset.icovs = np.full((4, 32, 32), 4.0)
+    dataset.icovs[1, 15, 15] = np.nan  # not usable
+    dataset.masks[1, 15, 16] = True  # masked
+    ctx = QualityControlContext(dataset, {DEFAULT_RESOURCE: result})
+    out = MatchedGoodnessOfFitMetric({}).compute(ctx)
+    # sqrt(n_core * icov * 3**2): 4 usable core pixels, 2 for star 1
+    expected_snr = np.sqrt(np.array([4, 2, 4]) * 4.0 * 9.0)
+    np.testing.assert_allclose(out["snr"][:3], expected_snr)
+    excess = (np.array(reduced[:3]) - 1.0) * result.dof[:3]
+    np.testing.assert_allclose(
+        out["relative_model_error"][:3],
+        [np.sqrt(excess[0]) / expected_snr[0], np.sqrt(excess[1]) / expected_snr[1], 0],
+    )  # chi2 < dof: no excess
+    # No noise model: both undefined.
+    assert np.isnan(out["snr"][3]) and np.isnan(out["relative_model_error"][3])
+
+
+def test_snr_is_undefined_without_inverse_variance():
+    out = MatchedGoodnessOfFitMetric({}).compute(_context(_matching_result()))
+    assert np.isnan(out["snr"]).all()
+    assert np.isnan(out["relative_model_error"]).all()
+
+
 def test_custom_resource_variant():
     result = _matching_result()
     ctx = _context(result, key="star_matching.exact")
