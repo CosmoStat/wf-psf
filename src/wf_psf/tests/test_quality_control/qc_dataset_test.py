@@ -192,6 +192,44 @@ def test_pipeline_runs_on_built_dataset():
     assert result.valid_mask[2:].all()
 
 
+def test_star_centres_are_read_sliced_and_drive_the_centroid_aperture(tmp_path):
+    """star_centres is a per-sample field: read from the input, sliced by
+    subset, and used by pixel_mask's centroid aperture (not the positions)."""
+    data = _she_like_dict()
+    centroids = np.tile([[8.0, 8.0]], (N, 1))  # stars off the stamp centre (5.5)
+    centroids[1] = [np.nan, np.nan]
+    data["star_centres"] = centroids
+    data["masks"][2, 7:10, 7:10] = 1  # star core masked, stamp centre clear
+    qc = build_quality_control_dataset(data)
+
+    np.testing.assert_array_equal(qc.star_centres, centroids)
+    assert "star_centres" not in qc.extras
+    np.testing.assert_array_equal(qc.subset([0, 2]).star_centres, centroids[[0, 2]])
+    with pytest.raises(ValueError, match="star_centres"):
+        build_quality_control_dataset({**data, "star_centres": centroids[:-1]})
+
+    fixture = (
+        Path(__file__).parent
+        / "data"
+        / "valid"
+        / "quality_control_pixel_masks_metrics_and_rejection.yaml"
+    )
+    config = tmp_path / "centroid.yaml"
+    config.write_text(
+        fixture.read_text().replace("centre: stamp_centre", "centre: centroid")
+    )
+    with pytest.warns(RuntimeWarning, match="contains no pixels"):
+        result = QualityControlPipeline(config).run(qc)
+    fraction = result.metrics["pixel_mask"]["aperture_masked_fraction"]
+    assert fraction[2] == 1.0  # core masked around the star
+    assert np.isnan(fraction[1])  # no centre: NaN, rejected
+    np.testing.assert_array_equal(
+        result.valid_mask, [True, False, False] + [True] * (N - 3)
+    )
+    # The stamp-centred aperture misses the masked core of star 2.
+    assert QualityControlPipeline(fixture).run(qc).valid_mask[2]
+
+
 def test_building_from_a_built_dataset_does_not_rescale_icovs():
     """Resolved icovs must not be multiplied by norm_factor**2 a second time."""
     qc = build_quality_control_dataset(_she_like_dict())

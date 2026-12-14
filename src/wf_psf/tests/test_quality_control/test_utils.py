@@ -17,6 +17,8 @@ class PSFDataset:
         self.n_src = n_src
         self.n_pix = n_pix
         self.positions = np.arange(n_src * 2).reshape(n_src, 2)
+        # Star centres in stamp pixels (x, y), off the stamp centre.
+        self.star_centres = np.full((n_src, 2), n_pix / 2)
         self.sources = np.zeros((n_src, n_pix, n_pix), dtype=float)
         self.masks = np.zeros((n_src, n_pix, n_pix), dtype=bool)
         self.icovs = None
