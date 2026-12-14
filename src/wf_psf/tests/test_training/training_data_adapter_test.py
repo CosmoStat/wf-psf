@@ -72,9 +72,10 @@ def test_validation_targets_mse(base_adapter):
     np.testing.assert_array_equal(targets, base_adapter.test_data["sources"])
 
 
-def test_train_targets_mask_mse(base_adapter):
-    """Test sources and masks are packed for mask_mse loss."""
-    tda = TrainingDataAdapter(base_adapter, loss_type="mask_mse")
+@pytest.mark.parametrize("loss_type", ["mask_mse", "mask_mse_fitted_flux"])
+def test_train_targets_mask_mse(base_adapter, loss_type):
+    """Test sources and masks are packed for the masked losses."""
+    tda = TrainingDataAdapter(base_adapter, loss_type=loss_type)
     targets = tda.train_targets
     assert isinstance(targets, tf.Tensor)
     # shape check: last dimension stacked
@@ -83,8 +84,9 @@ def test_train_targets_mask_mse(base_adapter):
     np.testing.assert_array_equal(targets[..., 1], base_adapter.train_data["masks"])
 
 
-def test_validation_targets_mask_mse(base_adapter):
-    tda = TrainingDataAdapter(base_adapter, loss_type="mask_mse")
+@pytest.mark.parametrize("loss_type", ["mask_mse", "mask_mse_fitted_flux"])
+def test_validation_targets_mask_mse(base_adapter, loss_type):
+    tda = TrainingDataAdapter(base_adapter, loss_type=loss_type)
     targets = tda.validation_targets
     assert isinstance(targets, tf.Tensor)
     assert targets.shape[-1] == 2
@@ -92,18 +94,20 @@ def test_validation_targets_mask_mse(base_adapter):
     np.testing.assert_array_equal(targets[..., 1], base_adapter.test_data["masks"])
 
 
-def test_mask_mse_raises_if_train_masks_missing(base_adapter):
+@pytest.mark.parametrize("loss_type", ["mask_mse", "mask_mse_fitted_flux"])
+def test_mask_mse_raises_if_train_masks_missing(base_adapter, loss_type):
     base_adapter.train_data.pop("masks")
     # keep validation masks
-    with pytest.raises(ValueError, match="mask_mse requires masks for train"):
-        TrainingDataAdapter(base_adapter, loss_type="mask_mse")
+    with pytest.raises(ValueError, match=f"{loss_type} requires masks for train"):
+        TrainingDataAdapter(base_adapter, loss_type=loss_type)
 
 
-def test_mask_mse_raises_if_validation_masks_missing(base_adapter):
+@pytest.mark.parametrize("loss_type", ["mask_mse", "mask_mse_fitted_flux"])
+def test_mask_mse_raises_if_validation_masks_missing(base_adapter, loss_type):
     base_adapter.test_data.pop("masks")
     # keep train masks
-    with pytest.raises(ValueError, match="mask_mse requires masks for validation"):
-        TrainingDataAdapter(base_adapter, loss_type="mask_mse")
+    with pytest.raises(ValueError, match=f"{loss_type} requires masks for validation"):
+        TrainingDataAdapter(base_adapter, loss_type=loss_type)
 
 
 def test_inputs_without_seds(base_adapter):
