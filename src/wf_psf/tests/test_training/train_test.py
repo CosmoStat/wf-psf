@@ -140,3 +140,42 @@ def test_train(
             )
             for arr in diff:
                 assert np.mean(arr) < 1.0e-9
+
+
+@pytest.mark.parametrize(
+    "loss_type, loss_cls, metric_cls",
+    [
+        (
+            "mask_mse",
+            train.train_utils.MaskedMeanSquaredError,
+            train.train_utils.MaskedMeanSquaredErrorMetric,
+        ),
+        (
+            "mask_mse_fitted_flux",
+            train.train_utils.MaskedMeanSquaredErrorFittedFlux,
+            train.train_utils.MaskedMeanSquaredErrorFittedFluxMetric,
+        ),
+    ],
+)
+def test_get_loss_and_metrics_masked_losses(loss_type, loss_cls, metric_cls):
+    """Each masked loss type returns its own loss and metric classes."""
+    from types import SimpleNamespace
+
+    handler = SimpleNamespace(training_hparams=SimpleNamespace(loss=loss_type))
+
+    loss, param_metrics, non_param_metrics = train.get_loss_and_metrics(handler)
+
+    assert type(loss) is loss_cls
+    assert [type(m) for m in param_metrics] == [metric_cls]
+    assert [type(m) for m in non_param_metrics] == [metric_cls]
+    assert param_metrics[0] is not non_param_metrics[0]
+    assert loss.name.startswith("masked_")
+
+
+def test_get_loss_and_metrics_unknown_loss_raises():
+    """An unknown loss type is rejected."""
+    from types import SimpleNamespace
+
+    handler = SimpleNamespace(training_hparams=SimpleNamespace(loss="huber"))
+    with pytest.raises(ValueError, match="Unknown loss type"):
+        train.get_loss_and_metrics(handler)
