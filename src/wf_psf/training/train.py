@@ -311,6 +311,35 @@ def get_loss_and_metrics(training_handler):
     return loss, param_metrics, non_param_metrics
 
 
+def optim_history_flags(model_params) -> tuple[bool, bool]:
+    """Read whether to save the parametric and non-parametric optimisation history.
+
+    The switches are ``param_hparams.save_optim_history_param`` and
+    ``nonparam_hparams.save_optim_history_nonparam`` in the training
+    configuration. They are read from the configuration, not from the PSF
+    model, because the models expose them under different names
+    (``save_optim_history_param`` on the semi-parametric model,
+    ``save_param_history`` on the physical one).
+
+    Parameters
+    ----------
+    model_params : RecursiveNamespace
+        The ``model_params`` section of the training configuration.
+
+    Returns
+    -------
+    tuple of bool
+        ``(save_param_history, save_nonparam_history)``. A missing switch
+        counts as ``False``.
+    """
+    param_hparams = getattr(model_params, "param_hparams", None)
+    nonparam_hparams = getattr(model_params, "nonparam_hparams", None)
+    return (
+        bool(getattr(param_hparams, "save_optim_history_param", False)),
+        bool(getattr(nonparam_hparams, "save_optim_history_nonparam", False)),
+    )
+
+
 def train(
     training_params,
     training_adapter,
@@ -468,17 +497,15 @@ def train(
         end_cycle = time.time()
         logger.info(f"Cycle{current_cycle} elapsed time: {end_cycle - start_cycle}")
 
-        # Save optimisation history in the saving dict
-        if (
-            hasattr(psf_model, "save_optim_history_param")
-            and psf_model.save_optim_history_param
-        ):
+        # Save optimisation history in the saving dict. A part that the
+        # cycle definition skipped has no history (None).
+        save_param_hist, save_nonparam_hist = optim_history_flags(
+            training_handler.model_params
+        )
+        if save_param_hist and hist_param is not None:
             saving_optim_hist[f"param_cycle{current_cycle}"] = hist_param.history
 
-        if (
-            hasattr(psf_model, "save_optim_history_nonparam")
-            and psf_model.save_optim_history_nonparam
-        ):
+        if save_nonparam_hist and hist_non_param is not None:
             saving_optim_hist[f"nonparam_cycle{current_cycle}"] = hist_non_param.history
 
     # Save last cycle if no cycles were saved
