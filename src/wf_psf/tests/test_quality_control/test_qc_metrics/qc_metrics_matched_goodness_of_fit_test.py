@@ -30,7 +30,7 @@ def _matching_result(reduced=(1.1, 2.5, 4.0, np.nan), n_valid=(1024, 900, 1000, 
     """A MatchingResult with the given reduced chi-square and usable pixels."""
     n = len(reduced)
     n_valid = np.asarray(n_valid)
-    dof = n_valid - 3
+    dof = np.where(n_valid > 3, n_valid - 3, np.nan)  # as the matcher returns it
     reduced = np.asarray(reduced, dtype=float)
     chi2 = reduced * dof
     return MatchingResult(
@@ -69,9 +69,27 @@ def test_compute_exposes_the_matching_statistics():
     assert set(out) == MatchedGoodnessOfFitMetric.diagnostics
     np.testing.assert_array_equal(out["reduced_chi2"], result.reduced_chi2)
     np.testing.assert_array_equal(out["chi2"], result.chi2)
-    np.testing.assert_array_equal(out["dof"], [1021, 897, 997, -3])
+    np.testing.assert_array_equal(out["dof"], [1021, 897, 997, np.nan])
     np.testing.assert_array_equal(out["n_valid"], [1024, 900, 1000, 0])
     assert all(v.dtype == float for v in out.values())
+
+
+def test_dof_is_nan_where_the_chi2_is_undefined():
+    """A result holding n_valid - 3 <= 0 (e.g. saved by an earlier version) gives NaN.
+
+    Otherwise a policy such as ``dof < 2000`` would retain a star without a
+    noise model.
+    """
+    result = _matching_result(reduced=(1.1, np.nan, np.nan), n_valid=(1024, 3, 0))
+    result.chi2 = np.array([1.1 * 1021, 0.5, np.nan])  # 3 pixels: finite chi2
+    result.dof = result.n_valid - 3  # integers: 1021, 0, -3
+    dataset = PSFDataset(n_src=3)
+    dataset.icovs = np.ones((3, 32, 32))
+    out = MatchedGoodnessOfFitMetric({}).compute(
+        QualityControlContext(dataset, {DEFAULT_RESOURCE: result})
+    )
+    np.testing.assert_array_equal(out["dof"], [1021, np.nan, np.nan])
+    assert np.isnan(out["relative_model_error"][1:]).all()
 
 
 def test_model_flux_masked_fraction():
