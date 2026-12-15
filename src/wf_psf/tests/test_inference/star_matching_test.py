@@ -17,11 +17,13 @@ import pytest
 import tensorflow as tf
 
 from wf_psf.inference.star_matching import (
+    TIP_TILT_INDICES,
     FourierShiftRenderer,
     MatchingConfig,
     MatchingResult,
     StarMatcher,
     ZernikeOffsetRenderer,
+    _chi2_statistics,
     _model_has_tip_tilt,
     estimate_shift_matrix,
     generate_matched_psf_models,
@@ -161,6 +163,15 @@ def test_matching_result_star_centres():
     assert np.isnan(centroids[2:]).all()
 
 
+def test_chi2_statistics_are_nan_without_degrees_of_freedom():
+    """dof, reduced chi2 and p-value are NaN without a chi2 or with n_valid <= 3."""
+    chi2 = np.array([1030.0, 0.5, np.nan])
+    dof, reduced, p_value = _chi2_statistics(chi2, np.array([1024, 3, 0]))
+    np.testing.assert_array_equal(dof, [1021, np.nan, np.nan])
+    assert reduced[0] == pytest.approx(1030.0 / 1021) and 0 < p_value[0] < 1
+    assert np.isnan(reduced[1:]).all() and np.isnan(p_value[1:]).all()
+
+
 def test_matcher_rejects_models_without_hooks():
     with pytest.raises(TypeError, match="required for matching"):
         StarMatcher(object(), model_params=RecursiveNamespace())
@@ -233,11 +244,24 @@ def test_matcher_recovers_synthetic_stars(exact_and_fast, method):
 
 
 def test_fast_mode_agrees_with_exact_mode(exact_and_fast):
+    """Fast mode reaches the exact optimum: parameters, errors, chi2 and stamps.
+
+    Measured on these stars: flux within 0.001 sigma, tip/tilt within
+    0.02 sigma, Fisher errors within 1e-5 (relative), stamps within 0.012 of
+    the pixel noise.
+    """
     exact, fast = exact_and_fast["exact"], exact_and_fast["fast"]
+    np.testing.assert_array_less(
+        np.abs(fast.flux - exact.flux), 0.1 * exact.sigma[:, 0]
+    )
     np.testing.assert_array_less(
         np.abs(fast.zeta - exact.zeta), 0.1 * exact.sigma[:, 1:]
     )
+    np.testing.assert_allclose(fast.sigma, exact.sigma, rtol=1e-3)
     np.testing.assert_allclose(fast.chi2, exact.chi2, atol=0.05)
+    # The matched stamps, which go into the validation products, differ by
+    # less than a tenth of the pixel noise.
+    assert np.abs(fast.stamps - exact.stamps).max() < 0.1 * SIGMA_NOISE
     assert fast.shift_matrix is not None and exact.shift_matrix is None
     # Tip/tilt index 1 moves columns, index 2 moves rows (positive scale).
     assert fast.shift_matrix[1, 0] > 1 and fast.shift_matrix[0, 1] > 1
@@ -275,6 +299,37 @@ def test_analytic_jacobian_matches_finite_differences(small_model, synthetic_sta
     coarse, fine = _fd_errors(renderer, ZETA_TRUE, analytic, (1e-2, 1e-3))
     assert fine < 1e-3
     assert coarse > 30 * fine  # central differences converge to it as step**2
+
+
+def test_analytic_jacobian_matches_autodiff(small_model, synthetic_stars):
+    """The hand-written JVP equals TensorFlow's derivative of the model's PSF layer.
+
+    A reference independent of the finite differences: forward-mode automatic
+    differentiation of ``tf_batch_poly_PSF`` itself, the layer that renders the
+    stamps, with no step to choose. The agreement is limited by float32
+    round-off only (measured: below 1e-7 of the peak derivative, against 5e-5
+    for central differences at the production step).
+    """
+    model, params = small_model
+    renderer = StarMatcher(model, params, ANALYTIC)._renderer(
+        POSITIONS, synthetic_stars[2]
+    )
+    analytic = renderer.jacobian(ZETA_TRUE, np.arange(3))
+    zmaps = tf.stack([model.zernike_maps[k] for k in TIP_TILT_INDICES])
+    zeta = tf.constant(ZETA_TRUE, tf.float32)
+    columns = []
+    for k in range(2):
+        # The stars are rendered independently, so one tangent along zeta_k
+        # for every star gives each star's own derivative.
+        tangent = np.zeros(ZETA_TRUE.shape, np.float32)
+        tangent[:, k] = 1.0
+        with tf.autodiff.ForwardAccumulator(zeta, tf.constant(tangent)) as acc:
+            opd = renderer._opd0 + tf.einsum("bk,kij->bij", zeta, zmaps)
+            psf = model.tf_batch_poly_PSF([opd, renderer._packed])
+        columns.append(acc.jvp(psf).numpy())
+    autodiff = np.stack(columns, axis=1).astype(np.float64)
+    scale = np.abs(analytic).max(axis=(1, 2, 3), keepdims=True)
+    assert np.all(np.abs(autodiff - analytic) / scale < 1e-5)
 
 
 def test_analytic_jacobian_with_different_wavelength_bins(small_model, synthetic_stars):
@@ -348,6 +403,8 @@ def test_stars_without_noise_model(small_model, synthetic_stars):
     np.testing.assert_array_equal(res.noise_model, [True, False, False])
     assert np.isfinite(res.chi2[0]) and np.isnan(res.chi2[1:]).all()
     assert np.isnan(res.reduced_chi2[1:]).all() and np.isnan(res.flux[2])
+    assert np.isnan(res.dof[1:]).all() and np.isnan(res.p_value[1:]).all()
+    np.testing.assert_array_equal(res.n_valid, [32 * 32, 0, 0])
     assert np.all(np.isfinite(res.stamps))
     assert np.abs(res.zeta[1] - ZETA_TRUE[1]).max() < 0.005
     np.testing.assert_array_equal(res.zeta[2], [0.0, 0.0])
