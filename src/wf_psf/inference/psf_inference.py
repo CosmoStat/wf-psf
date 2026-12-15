@@ -84,6 +84,7 @@ class InferenceConfigHandler:
         self.set_config_paths()
         self.training_config = read_conf(self.trained_model_config_path).training
 
+        self.data_config = None
         if self.data_config_path is not None:
             # Load the data configuration
             self.data_config = DataConfigHandler(self.data_config_path)
@@ -96,7 +97,7 @@ class InferenceConfigHandler:
           - trained_model_path
           - model_subdir
           - trained_model_config_path
-          - data_config_path
+          - data_config_path (None when the field is blank or missing)
         """
         # Set config paths
         config_paths = self.inference_config.configs
@@ -106,7 +107,11 @@ class InferenceConfigHandler:
         self.trained_model_config_path = (
             self.trained_model_path / config_paths.trained_model_config_path
         )
-        self.data_config_path = self.trained_model_path / config_paths.data_config_path
+        # data_config_path is optional: blank means no data configuration.
+        data_config_path = getattr(config_paths, "data_config_path", None)
+        self.data_config_path = (
+            self.trained_model_path / data_config_path if data_config_path else None
+        )
 
     @property
     def schema_mode(self) -> DatasetMode:
@@ -144,13 +149,15 @@ class InferenceConfigHandler:
         Notes
         -----
         Updates are applied in-place to ``training_config.model_params``.
+        A field left blank (``None``) in the inference configuration keeps
+        the training value.
         """
         model_params = training_config.model_params
-        inf_model_params = inference_config.model_params
+        inf_model_params = getattr(inference_config, "model_params", None)
 
         if model_params and inf_model_params:
             for key, value in inf_model_params.__dict__.items():
-                if hasattr(model_params, key):
+                if value is not None and hasattr(model_params, key):
                     setattr(model_params, key, value)
 
 
@@ -486,6 +493,11 @@ class PSFInference:
         if self._model_data_adapter is None:
             logger.info("Generating the model data adapter...")
             dataset_params = self.data_config
+            if dataset_params is None:
+                raise ValueError(
+                    "No data configuration: set inference.configs.data_config_path "
+                    "to build the model data adapter."
+                )
 
             # Use the factory — it will normalize, convert dicts/dataclasses, and produce LoadedDataset
             self._model_data_adapter = DataAdapterFactory.build(dataset_params)
@@ -572,9 +584,43 @@ class PSFInference:
             weights_path_pattern,
         )
 
+    def _model_param(self, key: str):
+        """Return a model parameter, inherited from the training config when blank.
+
+        Parameters
+        ----------
+        key : str
+            Name of the field in ``model_params``.
+
+        Returns
+        -------
+        Any
+            The value in the inference configuration's ``model_params`` if it
+            is set, otherwise the value in the training configuration's
+            ``model_params``.
+
+        Raises
+        ------
+        ValueError
+            If neither configuration sets the field.
+        """
+        inference_params = getattr(self.inference_config, "model_params", None)
+        value = getattr(inference_params, key, None)
+        if value is None:
+            value = getattr(self.training_config.model_params, key, None)
+        if value is None:
+            raise ValueError(
+                f"model_params.{key} is set neither in the inference "
+                "configuration nor in the training configuration."
+            )
+        return value
+
     @property
     def n_bins_lambda(self):
         """Get the number of wavelength bins for inference.
+
+        Taken from the inference configuration's ``model_params``, or from
+        the training configuration's when left blank there.
 
         Returns
         -------
@@ -582,7 +628,7 @@ class PSFInference:
             The number of wavelength bins used during inference.
         """
         if self._n_bins_lambda is None:
-            self._n_bins_lambda = self.inference_config.model_params.n_bins_lambda
+            self._n_bins_lambda = self._model_param("n_bins_lambda")
         return self._n_bins_lambda
 
     @property
@@ -617,13 +663,16 @@ class PSFInference:
     def output_dim(self):
         """Get the output dimension for PSF inference.
 
+        Taken from the inference configuration's ``model_params``, or from
+        the training configuration's when left blank there.
+
         Returns
         -------
         int
             The output dimension (height and width) of the inferred PSFs.
         """
         if self._output_dim is None:
-            self._output_dim = self.inference_config.model_params.output_dim
+            self._output_dim = self._model_param("output_dim")
         return self._output_dim
 
     def run_inference(self) -> np.ndarray:
