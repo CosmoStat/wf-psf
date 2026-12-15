@@ -561,10 +561,10 @@ class MatchingResult:
     n_valid : np.ndarray
         Usable pixels (valid mask, finite positive icov).
     dof : np.ndarray
-        ``n_valid - 3``.
+        ``n_valid - 3`` (float); NaN without a noise model or if
+        ``n_valid <= 3``.
     reduced_chi2, p_value : np.ndarray
-        ``chi2 / dof`` and ``P(chi2_dof > chi2)``; NaN without a noise model
-        or if ``dof <= 0``.
+        ``chi2 / dof`` and ``P(chi2_dof > chi2)``; NaN where ``dof`` is.
     sigma : np.ndarray
         Fisher 1-sigma errors of (flux, zeta_1, zeta_2), shape ``(n, 3)``.
     n_iter : np.ndarray
@@ -657,11 +657,16 @@ def _model_has_tip_tilt(psf_model, model_params) -> bool:
 
 
 def _chi2_statistics(chi2: np.ndarray, n_valid: np.ndarray):
-    """Return degrees of freedom, reduced chi-square and p-value per star."""
-    dof = n_valid - N_FIT_PARAMS
+    """Return degrees of freedom, reduced chi-square and p-value per star.
+
+    All three are NaN where the chi-square is undefined (no noise model) or the
+    fit leaves no degree of freedom (``n_valid <= 3``), so that a threshold
+    policy on any of them rejects the star.
+    """
+    ok = np.isfinite(chi2) & (n_valid > N_FIT_PARAMS)
+    dof = np.where(ok, n_valid - N_FIT_PARAMS, np.nan)
     reduced = np.full(chi2.shape, np.nan)
     p_value = np.full(chi2.shape, np.nan)
-    ok = np.isfinite(chi2) & (dof > 0)
     reduced[ok] = chi2[ok] / dof[ok]
     p_value[ok] = stats.chi2.sf(chi2[ok], dof[ok])
     return dof, reduced, p_value
