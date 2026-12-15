@@ -59,7 +59,8 @@ class MatchedGoodnessOfFitMetric(QualityMetric):
     ``chi2``
         ``sum icov (data - matched model)**2`` over the usable pixels.
     ``dof``
-        ``n_valid - 3`` (flux and two tip/tilt offsets fitted).
+        ``n_valid - 3`` (flux and two tip/tilt offsets fitted); NaN where the
+        chi-square is undefined or ``n_valid <= 3``.
     ``reduced_chi2``
         ``chi2 / dof``.
     ``p_value``
@@ -86,8 +87,9 @@ class MatchedGoodnessOfFitMetric(QualityMetric):
         noise).
 
     Stars without a noise model (no inverse variance) or that could not be
-    fitted have NaN chi-square statistics, ``snr`` and
-    ``relative_model_error``, which every threshold policy rejects.
+    fitted have NaN chi-square statistics (``chi2``, ``dof``,
+    ``reduced_chi2``, ``p_value``), ``snr`` and ``relative_model_error``,
+    which every threshold policy rejects; their ``n_valid`` is 0.
 
     Parameters
     ----------
@@ -148,15 +150,20 @@ class MatchedGoodnessOfFitMetric(QualityMetric):
             result.stamps, getattr(context.dataset, "icovs", None), masks
         )
         snr = np.where(np.asarray(result.noise_model, dtype=bool), snr, np.nan)
+        chi2 = np.asarray(result.chi2, dtype=float)
+        # NaN where undefined, whatever the result's origin (a result reloaded
+        # from an older file may hold n_valid - 3 <= 0 there).
+        dof = np.asarray(result.dof, dtype=float)
+        dof = np.where(np.isfinite(chi2) & (dof > 0), dof, np.nan)
         return {
-            "chi2": np.asarray(result.chi2, dtype=float),
-            "dof": np.asarray(result.dof, dtype=float),
+            "chi2": chi2,
+            "dof": dof,
             "reduced_chi2": np.asarray(result.reduced_chi2, dtype=float),
             "p_value": np.asarray(result.p_value, dtype=float),
             "n_valid": np.asarray(result.n_valid, dtype=float),
             "model_flux_masked_fraction": _masked_flux_fraction(result.stamps, masks),
             "snr": snr,
-            "relative_model_error": _relative_model_error(result.chi2, result.dof, snr),
+            "relative_model_error": _relative_model_error(chi2, dof, snr),
         }
 
 
