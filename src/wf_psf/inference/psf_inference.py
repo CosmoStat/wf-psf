@@ -193,6 +193,22 @@ class PSFInferenceEngine:
         self.output_dim = output_dim
         self._inferred_psfs: np.ndarray | None = None
 
+        self._predict_batch = tf.function(
+            self._predict_batch_impl,
+            reduce_retracing=True,
+        )
+
+    def _predict_batch_impl(
+        self,
+        positions: tf.Tensor,
+        sed_data: tf.Tensor,
+    ) -> tf.Tensor:
+        """Run compiled model inference for one batch."""
+        return self.trained_model(
+            [positions, sed_data],
+            training=False,
+        )
+
     @property
     def inferred_psfs(self) -> np.ndarray | None:
         """Access the cached inferred PSFs, if available.
@@ -245,10 +261,10 @@ class PSFInferenceEngine:
             # Define the batch positions
             batch_pos = positions[counter:end_sample, :]
             batch_seds = sed_data[counter:end_sample, :, :]
-            batch_inputs = [batch_pos, batch_seds]
+            #batch_inputs = [batch_pos, batch_seds]
 
             # Generate PSFs for the current batch
-            batch_psfs = self.trained_model(batch_inputs, training=False)
+            batch_psfs = self._predict_batch(batch_pos, batch_seds)
 
             self._inferred_psfs[counter:end_sample, :, :] = batch_psfs.numpy()
 
@@ -299,18 +315,24 @@ class PSFInferenceEngine:
 class PSFInference:
     """Perform PSF inference using a pre-trained WaveDiff model.
 
-    This class manages the configuration and data preparation required to
-    generate PSF models from a pre-trained WaveDiff model. It loads the
-    inference configuration, prepares the input dataset through the
+     This class manages the configuration and data preparation required to
+    generate PSF models from a pre-trained WaveDiff model. It loads or accepts
+    the inference configuration, prepares the input dataset through the
     appropriate data adapter, and manages the PSF inference engine.
 
     Parameters
     ----------
-    inference_config_path : str
-        Path to the inference configuration YAML file.
+    inference_config_path : str or None
+        Path to the inference configuration YAML file. Used when no
+        configuration handler is provided.
+
     dataset : PSFDataset
         Dataset containing the source positions and SEDs required for PSF
         inference. Optional source images and masks may also be provided.
+
+    config_handler : InferenceConfigHandler or None
+        Existing inference configuration handler. If provided, it is used
+        instead of loading the configuration from ``inference_config_path``.
 
     Attributes
     ----------
@@ -318,6 +340,8 @@ class PSFInference:
         Path to the inference configuration file.
     dataset : PSFDataset
         Dataset used as input for PSF inference.
+    config_handler : InferenceConfigHandler
+        Handler containing the loaded inference configuration parameters.
     engine : PSFInferenceEngine or None
         PSF inference engine used to generate the PSF models. The engine
         is initialized when inference is first run.
@@ -351,14 +375,14 @@ class PSFInference:
         psf = psfs[0]
     """
 
-    def __init__(self, inference_config_path: str, dataset: PSFDataset):
+    def __init__(self, inference_config_path: str, dataset: PSFDataset, config_handler: InferenceConfigHandler | None = None):
         self.inference_config_path = inference_config_path
 
         # Inputs for the model
         self.dataset = dataset
 
         # Internal caches for lazy-loading
-        self._config_handler = None
+        self._config_handler = config_handler
         self._simPSF = None
         self._trained_psf_model = None
         self._n_bins_lambda = None

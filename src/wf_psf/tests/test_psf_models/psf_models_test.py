@@ -25,6 +25,21 @@ def test_get_psf_model_weights_filepath():
         == "src/wf_psf/tests/data/validation/main_random_seed/checkpoint/checkpoint_callback_poly_sample_w_bis1_2k_cycle2"
     )
 
+def test_get_psf_model_weights_filepath_with_dot_in_directory(tmp_path):
+    checkpoint_dir = tmp_path / "run_qc_0.1" / "checkpoint"
+    checkpoint_dir.mkdir(parents=True)
+
+    checkpoint_file = (
+        checkpoint_dir / "checkpoint_callback_cycle2.index"
+    )
+    checkpoint_file.touch()
+
+    result = psf_models.get_psf_model_weights_filepath(
+        str(checkpoint_dir / "*.index")
+    )
+
+    assert result == str(checkpoint_file.with_suffix(""))
+
 
 @psf_models.register_psfclass
 class RegisterPSFFactoryClass(psf_models.PSFModelBaseFactory):

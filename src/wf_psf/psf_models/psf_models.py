@@ -7,13 +7,16 @@ to manage the parameters of the psf model.
 
 """
 
-import numpy as np
-import tensorflow as tf
-from wf_psf.sims.psf_simulator import PSFSimulator
-from wf_psf.utils.utils import zernike_generator
-from wf_psf.utils.optimizer import is_optimizer_instance, get_optimizer
 import glob
 import logging
+from pathlib import Path
+
+import numpy as np
+import tensorflow as tf
+
+from wf_psf.sims.psf_simulator import PSFSimulator
+from wf_psf.utils.optimizer import get_optimizer, is_optimizer_instance
+from wf_psf.utils.utils import zernike_generator
 
 logger = logging.getLogger(__name__)
 
@@ -218,11 +221,13 @@ def get_psf_model_weights_filepath(weights_filepath):
 
     """
     try:
-        return glob.glob(weights_filepath)[0].split(".")[0]
+        matched_filepath = glob.glob(weights_filepath)[0]
+        return str(Path(matched_filepath).with_suffix(""))
     except IndexError:
-        msg=f"{weights_filepath} is incorrect."
+        msg = f"{weights_filepath} is incorrect."
         logger.exception(
-            "PSF weights file not found. Check that you've specified the correct weights file in the your config file."
+            "PSF weights file not found. Check that you've specified "
+            "the correct weights file in your config file."
         )
         raise PSFModelError(msg)
 
