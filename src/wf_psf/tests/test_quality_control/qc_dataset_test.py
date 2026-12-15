@@ -140,6 +140,25 @@ def test_build_from_data_adapter_carries_split():
     assert qc.is_training.sum() == N // 2
 
 
+def test_build_from_adapter_after_split_and_join_keeps_rows_aligned():
+    """is_training still matches the rows after split_data then join_data."""
+    data = _she_like_dict()
+    data.pop("metadata")
+    params = RecursiveNamespace(target_field="images", train_fraction=0.5, seed=7)
+    adapter = DataAdapter(
+        dataset=LoadedDataset(complete=data), converter=None, params=params
+    )
+    adapter.split_data()
+    train_images = adapter.train_data["sources"].copy()
+    adapter.join_data()
+
+    qc = build_quality_control_dataset(adapter)
+    np.testing.assert_array_equal(qc.sources, data["images"])
+    np.testing.assert_array_equal(qc.positions, data["positions"])
+    np.testing.assert_array_equal(qc.is_training, adapter.is_training)
+    np.testing.assert_array_equal(qc.sources[adapter.train_indices], train_images)
+
+
 def test_build_from_presplit_adapter_requires_join():
     data = _she_like_dict()
     data.pop("metadata")

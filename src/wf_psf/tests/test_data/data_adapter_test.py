@@ -589,6 +589,34 @@ class TestDataAdapterSplitProvenance:
         assert flags.dtype == bool and flags.sum() == 7
         assert np.all(flags[train_idx]) and not np.any(flags[test_idx])
 
+    def test_split_then_join_restores_complete_order(self, mock_converter):
+        """join_data after split_data gives back the rows in their original order.
+
+        It used to concatenate train then test while train_indices kept
+        the original order, so is_training no longer matched the rows.
+        """
+        complete = self._complete_with_noise_model()
+        adapter = DataAdapter(
+            dataset=FakeLoadedDataset(complete=complete),
+            converter=mock_converter,
+            params=shallow_params(),
+        )
+        adapter.split_data(ratio=0.7, seed=3)
+        train_idx = adapter.train_indices
+        train_sources = adapter.train_data["sources"].copy()
+
+        adapter.join_data()
+
+        for key in ["sources", "positions", "masks", "icovs", "norm_factor"]:
+            np.testing.assert_array_equal(adapter.complete_data[key], complete[key])
+        np.testing.assert_array_equal(adapter.train_indices, train_idx)
+        np.testing.assert_array_equal(
+            adapter.complete_data["sources"][adapter.train_indices], train_sources
+        )
+        np.testing.assert_array_equal(
+            np.flatnonzero(adapter.is_training), np.sort(train_idx)
+        )
+
     def test_indices_are_copies(self, mock_converter):
         adapter = DataAdapter(
             dataset=FakeLoadedDataset(complete=self._complete_with_noise_model()),

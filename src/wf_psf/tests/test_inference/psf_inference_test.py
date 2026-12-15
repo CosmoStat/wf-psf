@@ -682,3 +682,159 @@ def test_generate_psf_models(mock_psf_inference, mock_dataset):
     mock_psf_inference.return_value.get_psfs.assert_called_once_with()
 
     np.testing.assert_array_equal(result, expected_psfs)
+
+
+def _configs_section(**fields):
+    """Build an ``inference.configs`` section with the required paths."""
+    return RecursiveNamespace(
+        trained_model_path="/path/to/trained/model",
+        model_subdir="psf_model",
+        trained_model_config_path="config/training_config.yaml",
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"data_config_path": None}, {"data_config_path": ""}, {}],
+    ids=["blank", "empty-string", "missing"],
+)
+def test_set_config_paths_without_data_config(fields):
+    """A blank or missing data_config_path is optional and gives None."""
+    handler = InferenceConfigHandler.__new__(InferenceConfigHandler)
+    handler.inference_config = RecursiveNamespace(configs=_configs_section(**fields))
+
+    handler.set_config_paths()
+
+    assert handler.data_config_path is None
+    assert handler.trained_model_config_path == (
+        handler.trained_model_path / "config/training_config.yaml"
+    )
+
+
+def test_set_config_paths_with_data_config():
+    """A data_config_path is resolved relative to trained_model_path."""
+    handler = InferenceConfigHandler.__new__(InferenceConfigHandler)
+    handler.inference_config = RecursiveNamespace(
+        configs=_configs_section(data_config_path="config/data_config.yaml")
+    )
+
+    handler.set_config_paths()
+
+    assert handler.data_config_path == (
+        handler.trained_model_path / "config/data_config.yaml"
+    )
+
+
+def test_load_configs_with_blank_data_config_path(tmp_path):
+    """The example inference config (blank data_config_path) loads.
+
+    This used to raise ``TypeError: unsupported operand type(s) for /:
+    'PosixPath' and 'NoneType'``.
+    """
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "training_config.yaml").write_text(
+        "training:\n  id_name: _test\n  model_params:\n    output_dim: 32\n"
+    )
+    inference_yaml = tmp_path / "inference_config.yaml"
+    inference_yaml.write_text(
+        "inference:\n"
+        "  batch_size: 4\n"
+        "  cycle: 2\n"
+        "  configs:\n"
+        f"    trained_model_path: {tmp_path}\n"
+        "    model_subdir: psf_model\n"
+        "    trained_model_config_path: config/training_config.yaml\n"
+        "    data_config_path:\n"
+    )
+
+    handler = InferenceConfigHandler(str(inference_yaml))
+
+    assert handler.data_config_path is None
+    assert handler.data_config is None
+    assert handler.training_config.model_params.output_dim == 32
+
+
+def test_overwrite_model_params_keeps_training_value_for_blank_fields():
+    """A blank inference field inherits the training value instead of None."""
+    training_config = RecursiveNamespace(
+        model_params=RecursiveNamespace(output_Q=3, output_dim=32, n_bins_lambda=8)
+    )
+    inference_config = RecursiveNamespace(
+        model_params=RecursiveNamespace(output_Q=1, output_dim=None)
+    )
+
+    InferenceConfigHandler.overwrite_model_params(training_config, inference_config)
+
+    assert training_config.model_params.output_Q == 1
+    assert training_config.model_params.output_dim == 32
+    assert training_config.model_params.n_bins_lambda == 8
+
+
+def test_overwrite_model_params_without_model_params_section():
+    """An inference config without model_params leaves the training values."""
+    training_config = RecursiveNamespace(
+        model_params=RecursiveNamespace(output_Q=3, output_dim=32)
+    )
+
+    InferenceConfigHandler.overwrite_model_params(
+        training_config, RecursiveNamespace(batch_size=4)
+    )
+
+    assert training_config.model_params.output_Q == 3
+    assert training_config.model_params.output_dim == 32
+
+
+def _inference_with_configs(inference_model_params, mock_dataset):
+    """Build a PSFInference whose config handler holds the given model_params."""
+    psf_dataset, _, _ = mock_dataset
+    inference = PSFInference(inference_config_path="dummy.yaml", dataset=psf_dataset)
+    inference._config_handler = MagicMock()
+    inference._config_handler.inference_config = (
+        RecursiveNamespace(batch_size=4)
+        if inference_model_params is None
+        else RecursiveNamespace(batch_size=4, model_params=inference_model_params)
+    )
+    inference._config_handler.training_config = RecursiveNamespace(
+        model_params=RecursiveNamespace(n_bins_lambda=8, output_dim=32)
+    )
+    return inference
+
+
+@pytest.mark.parametrize(
+    "inference_model_params, expected",
+    [
+        (RecursiveNamespace(n_bins_lambda=20, output_dim=64), (20, 64)),
+        (RecursiveNamespace(n_bins_lambda=None, output_dim=None), (8, 32)),
+        (RecursiveNamespace(output_Q=1), (8, 32)),
+        (None, (8, 32)),
+    ],
+    ids=["set", "blank", "missing-fields", "missing-section"],
+)
+def test_n_bins_lambda_and_output_dim_inherit_from_training(
+    inference_model_params, expected, mock_dataset
+):
+    """n_bins_lambda and output_dim fall back to the training configuration."""
+    inference = _inference_with_configs(inference_model_params, mock_dataset)
+
+    assert (inference.n_bins_lambda, inference.output_dim) == expected
+
+
+def test_model_param_set_nowhere_raises(mock_dataset):
+    """A field set in neither configuration raises a clear error."""
+    inference = _inference_with_configs(None, mock_dataset)
+    inference._config_handler.training_config = RecursiveNamespace(
+        model_params=RecursiveNamespace()
+    )
+
+    with pytest.raises(ValueError, match="model_params.output_dim"):
+        _ = inference.output_dim
+
+
+def test_model_data_adapter_without_data_config_raises(mock_dataset):
+    """Asking for the model data adapter without a data config says why."""
+    inference = _inference_with_configs(None, mock_dataset)
+    inference._config_handler.data_config = None
+
+    with pytest.raises(ValueError, match="data_config_path"):
+        _ = inference.model_data_adapter
