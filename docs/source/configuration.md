@@ -186,7 +186,9 @@ units of `sources` (`icovs * norm_factor**2`).
 When a complete dataset is split, every per-source array is split, and the
 drawn indices are recorded on the data adapter (`train_indices`,
 `test_indices`, `is_training`). `join_data()` joins the canonical keys and the
-optional fields above.
+optional fields above, with the rows in the order recorded by the split, so
+`is_training` still matches them. A dataset provided already split joins as
+train followed by test.
 
 **Requirements**
 
