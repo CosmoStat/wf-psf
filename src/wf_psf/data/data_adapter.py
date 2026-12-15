@@ -493,6 +493,12 @@ class DataAdapter:
         Notes
         -----
         Only keys present in both train and test datasets are joined.
+
+        The rows are put back in the complete-dataset order recorded by the
+        split (:attr:`train_indices`, :attr:`test_indices`), so that
+        ``complete_data``, ``train_indices`` and ``is_training`` stay aligned
+        after a ``split_data()`` then ``join_data()`` round trip. For a
+        dataset provided already split, that order is train followed by test.
         """
         if self._structure_state != StructureState.SPLIT:
             raise RuntimeError("Join only allowed from SPLIT state.")
@@ -505,11 +511,22 @@ class DataAdapter:
             dict.fromkeys([*self._canonical_keys, *PER_SAMPLE_OPTIONAL_KEYS])
         )
 
-        self._complete_data = {
-            k: np.concatenate([self._train_data[k], self._test_data[k]], axis=0)
-            for k in keys_to_join
-            if k in self._train_data and k in self._test_data
-        }
+        # Joined row j is row complete_index[j] of the complete dataset.
+        complete_index = None
+        if self._train_indices is not None and self._test_indices is not None:
+            complete_index = np.concatenate([self._train_indices, self._test_indices])
+        n_samples = None if complete_index is None else len(complete_index)
+
+        self._complete_data = {}
+        for k in keys_to_join:
+            if k not in self._train_data or k not in self._test_data:
+                continue
+            joined = np.concatenate([self._train_data[k], self._test_data[k]], axis=0)
+            if n_samples is not None and joined.shape[0] == n_samples:
+                reordered = np.empty_like(joined)
+                reordered[complete_index] = joined
+                joined = reordered
+            self._complete_data[k] = joined
 
         self._structure_state = StructureState.COMPLETE
 
