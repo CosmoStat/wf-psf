@@ -155,6 +155,11 @@ def test_train(
             train.train_utils.MaskedMeanSquaredErrorFittedFlux,
             train.train_utils.MaskedMeanSquaredErrorFittedFluxMetric,
         ),
+        (
+            "mask_mse_renormalised",
+            train.train_utils.MaskedMeanSquaredErrorRenormalised,
+            train.train_utils.MaskedMeanSquaredErrorRenormalisedMetric,
+        ),
     ],
 )
 def test_get_loss_and_metrics_masked_losses(loss_type, loss_cls, metric_cls):
