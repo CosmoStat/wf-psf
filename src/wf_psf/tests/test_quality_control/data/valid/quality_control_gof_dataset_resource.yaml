@@ -1,0 +1,30 @@
+resources:
+  psf_models:
+    standard:
+      inference_config: inference_standard.yaml
+
+
+
+metrics:
+  goodness_of_fit:
+    enabled: true
+    required_resources:
+      - psf_models.standard
+    params: {}
+
+
+
+rejection:
+
+  goodness_of_fit:
+    enabled: false
+    diagnostic: reduced_chi2_mad
+    policy:
+      threshold:
+        value: 3.0
+        operator: "<"
+
+reporting:
+
+  save_metrics: true
+  log_statistics: true
