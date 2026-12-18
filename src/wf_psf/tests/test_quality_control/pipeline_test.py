@@ -2,7 +2,7 @@ from contextlib import nullcontext as does_not_raise
 import numpy as np
 from pathlib import Path
 import pytest
-from unittest.mock import call, patch
+from unittest.mock import call, patch, MagicMock
 
 from wf_psf.quality_control.pipeline import QualityControlPipeline
 from wf_psf.quality_control.config import (
@@ -16,6 +16,7 @@ from wf_psf.quality_control.metrics.pixel_masks import PixelMaskMetric
 from wf_psf.quality_control.metrics.goodness_of_fit import GoodnessOfFitMetric
 from wf_psf.quality_control.rejection.threshold import ThresholdRejectionPolicy
 from wf_psf.quality_control.resource_identifier import ResourceIdentifier
+from wf_psf.quality_control.resources import RESOURCE_PREPARERS
 from wf_psf.tests.test_quality_control.test_utils import get_pixel_mask
 
 
@@ -300,8 +301,8 @@ def test_pipeline_run_single_rejection_policy(pipeline_factory):
     }
 
     gof_metric_results = {
-        "chi_square": np.array([123.0, 345.0, 678.0]),
-        "reduced_chi_square": np.array([1.2, 1.4, 1.1]),
+        "chi2_mad": np.array([123.0, 345.0, 678.0]),
+        "reduced_chi2_mad": np.array([1.2, 1.4, 1.1]),
     }
 
     validity_mask = np.array([True, False, True])
@@ -374,8 +375,8 @@ def test_pipeline_run_multiple_rejection_policies(pipeline_factory):
     }
 
     gof_metric_results = {
-        "chi_square": np.array([123.0, 345.0, 678.0]),
-        "reduced_chi_square": np.array([1.2, 1.4, 1.1]),
+        "chi2_mad": np.array([123.0, 345.0, 678.0]),
+        "reduced_chi2_mad": np.array([1.2, 1.4, 1.1]),
     }
     validity_masks = [
         np.array([True, True, False]),
@@ -416,7 +417,7 @@ def test_pipeline_run_multiple_rejection_policies(pipeline_factory):
         mock_apply.assert_has_calls(
             [
                 call(pixel_mask_metric_results["aperture_masked_fraction"]),
-                call(gof_metric_results["reduced_chi_square"]),
+                call(gof_metric_results["reduced_chi2_mad"]),
             ],
             any_order=True,
         )
@@ -457,8 +458,8 @@ def test_pipeline_run_rejection_policy_disabled(pipeline_factory):
     }
 
     gof_metric_results = {
-        "chi_square": np.array([123.0, 345.0, 678.0]),
-        "reduced_chi_square": np.array([1.2, 1.4, 1.1]),
+        "chi2": np.array([123.0, 345.0, 678.0]),
+        "reduced_chi2_mad": np.array([1.2, 1.4, 1.1]),
     }
 
     with (
@@ -615,3 +616,27 @@ def test_pipeline_run_pixel_mask_metrics_and_rejection(
         result.valid_mask,
         np.array([True, False]),
     )
+
+
+def test_pipeline_run_passes_dataset_to_resource_preparer(
+    dataset_factory, pipeline_factory, monkeypatch
+):
+    dataset = dataset_factory(n_src=2, n_pix=5)
+
+    mock_preparer = MagicMock(return_value=np.array([1.0, 2.0]))
+
+    monkeypatch.setitem(
+        RESOURCE_PREPARERS,
+        "psf_models",
+        mock_preparer,
+    )
+
+    pipeline = pipeline_factory("valid/quality_control_gof_dataset_resource.yaml")
+
+    with patch.object(GoodnessOfFitMetric, "compute") as mock_compute:
+        mock_compute.return_value = {"reduced_chi2_mad": np.array([1.0, 2.0])}
+
+        pipeline.run(dataset=dataset)
+
+    mock_preparer.assert_called_once()
+    assert mock_preparer.call_args.args[0] is dataset

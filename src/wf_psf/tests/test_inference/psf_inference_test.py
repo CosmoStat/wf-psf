@@ -190,6 +190,14 @@ def psf_setup(mock_dataset, mock_inference_config, request):
 
 
 @pytest.fixture
+def mock_engine():
+    """
+    Create a PSFInferenceEngine with a mocked trained model.
+    """
+    return PSFInferenceEngine(trained_model=MagicMock(), batch_size=2, output_dim=8)
+
+
+@pytest.fixture
 def mock_compute_psfs_with_cache(psf_setup):
     """
     Fixture that patches PSFInferenceEngine.compute_psfs with a side effect
@@ -223,6 +231,41 @@ def mock_compute_psfs_with_cache(psf_setup):
 # -----------------------
 # Tests
 # -----------------------
+def test_config_handler_is_created_when_not_provided(mock_dataset):
+    """Test that config_handler is lazily instantiated."""
+    psf_dataset, _, _ = mock_dataset
+
+    with patch("wf_psf.inference.psf_inference.InferenceConfigHandler") as mock_handler:
+        inference = PSFInference(
+            inference_config_path="inference.yaml",
+            dataset=psf_dataset,
+        )
+
+        mock_handler.assert_not_called()
+
+        handler = inference.config_handler
+
+        mock_handler.assert_called_once_with("inference.yaml")
+        assert handler is mock_handler.return_value
+
+
+def test_provided_config_handler_is_reused(mock_dataset):
+    psf_dataset, _, _ = mock_dataset
+    mock_config_handler = MagicMock()
+
+    with patch(
+        "wf_psf.inference.psf_inference.InferenceConfigHandler"
+    ) as mock_handler_class:
+        psf_generator = PSFInference(
+            inference_config_path="/dummy/path.yaml",
+            dataset=psf_dataset,
+            config_handler=mock_config_handler,
+        )
+
+        assert psf_generator.config_handler is mock_config_handler
+        mock_handler_class.assert_not_called()
+
+
 def test_prepare_configs(mock_training_config, mock_inference_config, mock_dataset):
     """Test preparing configurations for inference."""
     # Mock the model_params object with some initial values
@@ -235,22 +278,24 @@ def test_prepare_configs(mock_training_config, mock_inference_config, mock_datas
     # Make copy of the original training config model_params
     original_model_params = mock_training_config.training.model_params
 
-    # Instantiate PSFInference
-    psf_generator = PSFInference(
-        inference_config_path="/dummy/path.yaml", dataset=psf_dataset
-    )
-
     # Mock the config handler attribute with a mock InferenceConfigHandler
     mock_config_handler = MagicMock(spec=InferenceConfigHandler)
     mock_config_handler.training_config = training_config.training
     mock_config_handler.inference_config = inference_config.inference
+
+    # Instantiate PSFInference
+    psf_generator = PSFInference(
+        inference_config_path="/dummy/path.yaml",
+        dataset=psf_dataset,
+        config_handler=mock_config_handler,
+    )
 
     # Patch the overwrite_model_params to use the real static method
     mock_config_handler.overwrite_model_params.side_effect = (
         InferenceConfigHandler.overwrite_model_params
     )
 
-    psf_generator._config_handler = mock_config_handler
+    assert psf_generator.config_handler is mock_config_handler
 
     # Run prepare_configs
     psf_generator.prepare_configs()
@@ -660,6 +705,63 @@ def test_engine_clear_cache(psf_setup):
     assert inference.engine._inferred_psfs is None, (
         "PSF cache should be cleared to None"
     )
+
+
+def test_predict_batch_impl(mock_engine):
+    positions = tf.constant([[1.0, 2.0], [3.0, 4.0]])
+    sed_data = tf.constant([[[1.0]], [[2.0]]])
+
+    mock_engine._predict_batch_impl(positions, sed_data)
+
+    mock_engine.trained_model.assert_called_once()
+
+    args, kwargs = mock_engine.trained_model.call_args
+
+    assert args[0][0] is positions
+    assert args[0][1] is sed_data
+    assert kwargs == {"training": False}
+
+
+@pytest.mark.parametrize(
+    "n_samples, expected_batch_sizes",
+    [
+        (4, [2, 2]),
+        (3, [2, 1]),
+    ],
+)
+def test_inferred_psfs_batches_correctly(mock_engine, n_samples, expected_batch_sizes):
+    positions = tf.constant([[float(i), float(i)] for i in range(n_samples)])
+    sed_data = tf.constant([[[float(i * 10)]] for i in range(n_samples)])
+
+    mock_engine.positions = positions
+    mock_engine.sed_data = sed_data
+
+    # Return predictable PSFs for each batch.
+    mock_engine._predict_batch = MagicMock(
+        side_effect=[
+            tf.ones((batch_size, 8, 8)) * (i + 1)
+            for i, batch_size in enumerate(expected_batch_sizes)
+        ]
+    )
+
+    inferred_psfs = mock_engine.compute_psfs(positions=positions, sed_data=sed_data)
+
+    assert mock_engine._predict_batch.call_count == 2
+
+    calls = mock_engine._predict_batch.call_args_list
+
+    assert len(calls) == len(expected_batch_sizes)
+
+    start = 0
+    for i, (call, batch_size) in enumerate(zip(calls, expected_batch_sizes)):
+        end = start + batch_size
+
+        np.testing.assert_array_equal(call.args[0], positions[start:end])
+        np.testing.assert_array_equal(call.args[1], sed_data[start:end])
+
+        np.testing.assert_array_equal(inferred_psfs[start:end], float(i + 1))
+
+        start = end
 
 
 @patch("wf_psf.inference.psf_inference.PSFInference")
