@@ -300,6 +300,10 @@ def get_loss_and_metrics(training_handler):
         loss = train_utils.MaskedMeanSquaredErrorFittedFlux()
         param_metrics = [train_utils.MaskedMeanSquaredErrorFittedFluxMetric()]
         non_param_metrics = [train_utils.MaskedMeanSquaredErrorFittedFluxMetric()]
+    elif loss_type == "mask_mse_renormalised":
+        loss = train_utils.MaskedMeanSquaredErrorRenormalised()
+        param_metrics = [train_utils.MaskedMeanSquaredErrorRenormalisedMetric()]
+        non_param_metrics = [train_utils.MaskedMeanSquaredErrorRenormalisedMetric()]
     elif loss_type == "mse" or None:
         loss = tf.keras.losses.MeanSquaredError()
         param_metrics = [tf.keras.metrics.MeanSquaredError()]

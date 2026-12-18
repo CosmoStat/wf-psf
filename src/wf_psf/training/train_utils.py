@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 # Values of `training_hparams.loss` whose targets carry the masks
 # (images and masks stacked on the last axis).
-MASKED_LOSS_TYPES = ("mask_mse", "mask_mse_fitted_flux")
+MASKED_LOSS_TYPES = ("mask_mse", "mask_mse_fitted_flux", "mask_mse_renormalised")
 
 
 class L1ParamScheduler(tf.keras.callbacks.Callback):
@@ -198,6 +198,86 @@ def masked_mse_fitted_flux(
     mask = tf.cast(mask, y_pred.dtype)
     flux = tf.stop_gradient(masked_fitted_flux(y_true, y_pred, mask))
     return masked_mse(y_true, flux[:, None, None] * y_pred, mask, sample_weight)
+
+
+def masked_renormalise(y_pred: tf.Tensor, mask: tf.Tensor) -> tf.Tensor:
+    """Divide each prediction by its sum over the unmasked pixels.
+
+    This is the normalisation of the real-data stamps (ImageUtils'
+    ``normalize_images`` divides each stamp, its masked pixels set to 0, by
+    its sum), applied to the model. A pixel counts with weight ``1 - mask``,
+    as in :func:`masked_mse`; for binary masks that is the stamp's unmasked
+    pixels. A prediction with no flux on the unmasked pixels becomes 0
+    instead of NaN, so such a star does not drive the model.
+
+    Parameters
+    ----------
+    y_pred : tf.Tensor
+        Predicted images with shape (batch, height, width).
+    mask : tf.Tensor
+        Masks with shape (batch, height, width), same convention as
+        :func:`masked_mse`: ``1`` excludes the pixel, ``0`` includes it.
+
+    Returns
+    -------
+    tf.Tensor
+        The renormalised predictions, shape (batch, height, width), in the
+        dtype of ``y_pred``. Each sums to 1 over its unmasked pixels.
+    """
+    y_pred = tf.convert_to_tensor(y_pred)
+    visible = 1 - tf.cast(mask, y_pred.dtype)
+    total = tf.reduce_sum(visible * y_pred, axis=[1, 2])
+    return tf.math.divide_no_nan(y_pred, total[:, None, None])
+
+
+def masked_mse_renormalised(
+    y_true: tf.Tensor,
+    y_pred: tf.Tensor,
+    mask: tf.Tensor,
+    sample_weight: Optional[tf.Tensor] = None,
+) -> tf.Tensor:
+    """Compute the masked mean squared error of the prediction renormalised like the data.
+
+    Each prediction is divided by its sum over the unmasked pixels
+    (:func:`masked_renormalise`) before :func:`masked_mse`, as the real-data
+    stamps were. Then:
+
+    - a stamp normalised over its unmasked pixels (``1 / (1 - f)`` too
+      bright there, with ``f`` its masked flux fraction) is fitted exactly by
+      the true PSF, as with :func:`masked_mse_fitted_flux`;
+    - the flux is not free: prediction and target both sum to 1 over the
+      unmasked pixels, so light the model puts in the wings is taken from the
+      core, and the loss sees it. With the fitted flux, which matches the
+      core, a faint halo spread over many pixels costs almost nothing;
+    - for a star with no masked pixel and a prediction that sums to 1 over
+      the stamp (the PSF models do), it equals :func:`masked_mse`.
+
+    The gradient goes through the normalisation: that term is what charges
+    light moved out of the core.
+
+    Parameters
+    ----------
+    y_true : tf.Tensor
+        Target images with shape (batch, height, width), normalised over
+        their unmasked pixels.
+    y_pred : tf.Tensor
+        Predicted images with shape (batch, height, width).
+    mask : tf.Tensor
+        Masks with shape (batch, height, width): ``1`` excludes the pixel,
+        ``0`` includes it.
+    sample_weight : tf.Tensor, optional
+        Sample weights for each image in the batch, with shape (batch,).
+
+    Returns
+    -------
+    tf.Tensor
+        The mean squared error over the unmasked pixels, after renormalisation.
+    """
+    # As in masked_mse_fitted_flux: work in the dtype of the prediction.
+    y_pred = tf.convert_to_tensor(y_pred)
+    y_true = tf.cast(y_true, y_pred.dtype)
+    mask = tf.cast(mask, y_pred.dtype)
+    return masked_mse(y_true, masked_renormalise(y_pred, mask), mask, sample_weight)
 
 
 class MaskedMeanSquaredError(tf.keras.losses.Loss):
@@ -449,6 +529,95 @@ class MaskedMeanSquaredErrorFittedFluxMetric(MaskedMeanSquaredErrorMetric):
             Per-sample weights of shape (batch,).
         """
         loss = masked_mse_fitted_flux(
+            y_true[..., 0], y_pred, y_true[..., 1], sample_weight
+        )
+        self.total_loss.assign_add(loss)
+        self.batch_count.assign_add(1.0)
+
+
+class MaskedMeanSquaredErrorRenormalised(MaskedMeanSquaredError):
+    """Masked MSE loss of the prediction renormalised over the unmasked pixels.
+
+    Same inputs as :class:`MaskedMeanSquaredError` (``y_true[..., 0]`` the
+    targets, ``y_true[..., 1]`` the masks, ``1`` = excluded pixel); the loss is
+    :func:`masked_mse_renormalised`. Selected with ``loss: mask_mse_renormalised``.
+    """
+
+    def __init__(self, name: str = "masked_mean_squared_error_renormalised", **kwargs):
+        """Initialize the loss.
+
+        Parameters
+        ----------
+        name : str, optional
+            Name of the loss. It starts with ``masked_`` so that the training
+            loop splits images and masks (see ``_resolve_training_outputs``).
+        **kwargs : dict
+            Additional keyword arguments passed to `tf.keras.losses.Loss`.
+        """
+        super().__init__(name=name, **kwargs)
+
+    def call(
+        self,
+        y_true: tf.Tensor,
+        y_pred: tf.Tensor,
+        sample_weight: Optional[tf.Tensor] = None,
+    ) -> tf.Tensor:
+        """Compute the loss.
+
+        Parameters
+        ----------
+        y_true : tf.Tensor
+            Tensor of shape (batch, height, width, 2): targets and masks.
+        y_pred : tf.Tensor
+            Tensor of shape (batch, height, width): predictions.
+        sample_weight : tf.Tensor, optional
+            Per-sample weights of shape (batch,).
+
+        Returns
+        -------
+        tf.Tensor
+            Scalar loss.
+        """
+        return masked_mse_renormalised(
+            y_true[..., 0], y_pred, y_true[..., 1], sample_weight
+        )
+
+
+class MaskedMeanSquaredErrorRenormalisedMetric(MaskedMeanSquaredErrorMetric):
+    """Batch-averaged :func:`masked_mse_renormalised`, as a Keras metric."""
+
+    def __init__(
+        self, name: str = "masked_mean_squared_error_renormalised", **kwargs
+    ) -> None:
+        """Initialize the metric.
+
+        Parameters
+        ----------
+        name : str, optional
+            The name of the metric instance.
+        **kwargs : additional keyword arguments
+            Additional arguments passed to the parent class initializer.
+        """
+        super().__init__(name=name, **kwargs)
+
+    def update_state(
+        self,
+        y_true: tf.Tensor,
+        y_pred: tf.Tensor,
+        sample_weight: Optional[tf.Tensor] = None,
+    ) -> None:
+        """Accumulate the loss of one batch.
+
+        Parameters
+        ----------
+        y_true : tf.Tensor
+            Tensor of shape (batch, height, width, 2): targets and masks.
+        y_pred : tf.Tensor
+            Tensor of shape (batch, height, width): predictions.
+        sample_weight : tf.Tensor, optional
+            Per-sample weights of shape (batch,).
+        """
+        loss = masked_mse_renormalised(
             y_true[..., 0], y_pred, y_true[..., 1], sample_weight
         )
         self.total_loss.assign_add(loss)
