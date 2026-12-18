@@ -261,7 +261,6 @@ class PSFInferenceEngine:
             # Define the batch positions
             batch_pos = positions[counter:end_sample, :]
             batch_seds = sed_data[counter:end_sample, :, :]
-            #batch_inputs = [batch_pos, batch_seds]
 
             # Generate PSFs for the current batch
             batch_psfs = self._predict_batch(batch_pos, batch_seds)
@@ -375,7 +374,12 @@ class PSFInference:
         psf = psfs[0]
     """
 
-    def __init__(self, inference_config_path: str, dataset: PSFDataset, config_handler: InferenceConfigHandler | None = None):
+    def __init__(
+        self,
+        inference_config_path: str,
+        dataset: PSFDataset,
+        config_handler: InferenceConfigHandler | None = None,
+    ):
         self.inference_config_path = inference_config_path
 
         # Inputs for the model
