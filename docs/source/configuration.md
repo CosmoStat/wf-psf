@@ -357,7 +357,7 @@ Controls batch size, loss function, monitor, optimizer selection, and multi-cycl
 ```yaml
 training_hparams:
   batch_size: 32           # Number of samples per training batch
-  loss: 'mask_mse'         # Loss function. Options: 'mask_mse', 'mask_mse_fitted_flux', 'mse'
+  loss: 'mask_mse'         # Loss function. Options: 'mask_mse', 'mask_mse_fitted_flux', 'mask_mse_renormalised', 'mse'
   monitor: 'loss'          # Monitor function used during training for checkpoint saving, e.g. options: loss (training loss), val_loss, etc.
   optimizer:
     name: 'rectified_adam' # Options: 'adam', 'rectified_adam'
@@ -378,6 +378,7 @@ training_hparams:
 - The `monitor` field determines which metric is used to select and save model checkpoints.
 - `loss` refers to the training loss defined by the `loss` parameter (e.g. `mask_mse`, `mse`).
 - `mask_mse_fitted_flux` fits one flux per star (least squares over the unmasked pixels) before the masked MSE, so the loss constrains the PSF shape but not the stamp normalisation. Use it when stamps are normalised over their unmasked pixels only (real data with masked pixels set to 0): with `mask_mse`, a star with a fraction `f` of its flux masked is a target `1/(1-f)` too bright.
+- `mask_mse_renormalised` divides each prediction by its sum over the unmasked pixels before the masked MSE, which is how such stamps were normalised. It is exact for masked stars, like `mask_mse_fitted_flux`, but the flux is not free: prediction and target both sum to 1 over the unmasked pixels, so light the model puts in the PSF wings is taken from the core and the loss sees it. With a fitted flux, which matches the core, a faint halo spread over many pixels costs almost nothing. For a star with no masked pixel it equals `mask_mse`.
 - `val_loss` refers to the same loss computed on the validation dataset.
 - Although validation data is available, `loss` may be preferred for reproducibility and consistency across configurations (e.g. when comparing masked and unmasked training setups).
 - If model generalization is the priority, `val_loss` is typically recommended.
