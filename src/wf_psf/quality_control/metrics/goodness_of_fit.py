@@ -1,12 +1,42 @@
-"""Goodness-of-fit quality metric.
+"""Goodness-of-fit quality metrics for PSF model predictions.
 
-Provides methods for evaluating PSF model agreement with observations
-using per-sample residual statistics, including pixel RMSE and
-chi-square metrics based on MAD noise estimates or inverse covariance
-maps.
+Evaluates the agreement between observed and predicted PSF images using
+per-sample residual statistics.
+
+The following diagnostics are computed:
+
+- Pixel RMSE: Root mean squared residual over valid pixels.
+- MAD-based chi-square: Chi-square-like statistic
+  using a per-sample noise estimate derived from the median absolute
+  deviation (MAD). The mean residual is subtracted from each sample before
+  computing the statistic to remove a constant residual offset, such as a
+  background-level difference, that is not relevant to evaluating the PSF
+  reconstruction.
+- Reduced MAD-based chi-square: MAD-based chi-square normalised by the
+  number of valid pixels minus one.
+- iCov-based chi-square (optional): Chi-square statistic weighted by
+  per-pixel inverse covariance values. Pixels with invalid or
+  non-positive inverse variances are excluded, and the residual mean
+  is inverse-variance weighted.
+- Reduced iCov-based chi-square: iCov-based chi-square normalised by
+  the number of usable pixels minus one.
+
+**Mask conventions**
+
+Pixel validity masks use Boolean values with the following convention:
+- `True`: valid pixel, included in metric calculations.
+- `False`: invalid pixel, excluded from metric calculations.
+
+This is the opposite of the common image-masking convention where `True`
+indicates a masked (invalid) pixel.
+
+Dataset pixel masks are respected by all diagnostics. Samples with
+insufficient valid data or unusable noise estimates receive NaN where
+the corresponding statistic cannot be computed.
 
 :Authors: Jennifer Pollack <jennifer.pollack@cea.fr>
 """
+
 from __future__ import annotations
 
 from wf_psf.quality_control.context import QualityControlContext
@@ -31,6 +61,7 @@ class GoodnessOfFitMetric(QualityMetric):
             "reduced_chi2_mad",
             "chi2_icov",
             "reduced_chi2_icov",
+            "n_valid_icov_pixels",
         }
     )
 
@@ -276,8 +307,11 @@ class GoodnessOfFitMetric(QualityMetric):
         """Compute per-sample chi-square using MAD noise estimates.
 
         The mean residual is subtracted from each sample's residuals before
-        computing chi-square. The noise estimate is a single scalar per sample,
-        applied uniformly to its valid pixels.
+        computing chi-square, removing a constant offset that could arise
+        from differences in background levels between observations. This
+        allows the statistic to focus on spatial variations in the residuals
+        rather than global background offsets. The noise estimate is a
+        single scalar per sample, applied uniformly to its valid pixels.
 
         Samples with no valid pixels or an invalid noise estimate (non-finite
         or non-positive) receive NaN.
@@ -310,6 +344,7 @@ class GoodnessOfFitMetric(QualityMetric):
             If residuals and valid_pixels have incompatible dimensions or
             shapes, or if noise_sigma or n_valid_pixels does not contain
             exactly one value per sample.
+
         """
         GoodnessOfFitMetric._validate_residual_inputs(
             residuals=residuals, valid_pixels=valid_pixels
