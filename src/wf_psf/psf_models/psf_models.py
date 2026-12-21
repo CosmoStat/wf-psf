@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import tensorflow as tf
 
+from wf_psf.instrument.sed_response import SEDResponse
 from wf_psf.sims.psf_simulator import PSFSimulator
 from wf_psf.utils.optimizer import get_optimizer, is_optimizer_instance
 from wf_psf.utils.utils import zernike_generator
@@ -301,6 +302,8 @@ def simPSF(model_params):
     """Instantiate and configure a Simulated PSF model.
 
     This function creates a `PSFSimulator` instance with the given model parameters, generates random Zernike coefficients, normalizes them, and produces a monochromatic PSF.
+    The instrument response applied to the SEDs comes from the optional block
+    ``model_params.sed_response`` (see `wf_psf.instrument.sed_response`).
 
     Parameters
     ----------
@@ -328,6 +331,7 @@ def simPSF(model_params):
         tel_focal_length=model_params.tel_focal_length,
         euclid_obsc=model_params.euclid_obsc,
         LP_filter_length=model_params.LP_filter_length,
+        sed_response=SEDResponse.from_model_params(model_params),
     )
 
     simPSF_np.gen_random_Z_coeffs(max_order=model_params.param_hparams.n_zernikes)

@@ -74,6 +74,12 @@ class PSFSimulator:
         SED interpolation mode. Default mode uses extrapolation.
     SED_interp_kind: str
         SED interpolation kind. Options are `'cubic'` or `'linear'`.
+    sed_response: SEDResponse or None
+        Instrument response (``wf_psf.instrument.sed_response.SEDResponse``).
+        If given, each SED is multiplied by the response and integrated over
+        equal-width bins spanning the response band (``SEDResponse.bin_sed``)
+        instead of being binned over its own range (``filter_SED``). Default
+        is `None`.
 
     """
 
@@ -97,6 +103,7 @@ class PSFSimulator:
         SED_interp_pts_per_bin=0,
         SED_extrapolate=True,
         SED_interp_kind="linear",
+        sed_response=None,
     ):
         # Telescope characteristics
         self.oversampling_rate = oversampling_rate  # dimensionless
@@ -121,6 +128,7 @@ class PSFSimulator:
         )
         self.SED_extrapolate = SED_extrapolate  # SED interpolation mode
         self.SED_interp_kind = SED_interp_kind  # Type of interpolation for the SED
+        self.sed_response = sed_response  # Instrument response applied to the SEDs
 
         # Class attributes
         self.z_coeffs = None
@@ -1074,8 +1082,12 @@ class PSFSimulator:
         weights: np.ndarray
             Weights for each wavelength bin in the SED
         """
-        # Integrate SED into n_bins
-        SED_filt = self.filter_SED(SED, n_bins)
+        # Integrate SED into n_bins: over the SED's own range, or SED x instrument
+        # response over the response band (sed_response.bin_sed).
+        if self.sed_response is None:
+            SED_filt = self.filter_SED(SED, n_bins)
+        else:
+            SED_filt = self.sed_response.bin_sed(SED, n_bins)
 
         # Add noise. Scale sigma for each bin. Normalise the SED.
         # SED_filt[:,1] = SED_filt[:,1] + self.SED_gen_noise(len(SED_filt), self.SED_sigma)/len(SED_filt) # Here we assume 1/N as the mean bin value
