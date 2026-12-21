@@ -312,6 +312,15 @@ model_params:
   sed_interp_kind: linear
   sed_sigma: 0
 
+  # Instrument response applied to the SEDs (optional; see below)
+  sed_response:
+    enabled: False
+    source: euclid_svo_public      # or euclid_mdb
+    plm_transmission_aux_path: null   # euclid_mdb only
+    plm_field_point: F2               # euclid_mdb only
+    quantum_efficiency_aux_path: null # euclid_mdb only
+    min_fraction: 0.01
+
   # Field and pixel coordinates
   x_lims: [0.0, 1000.0]
   y_lims: [0.0, 1000.0]
@@ -323,6 +332,52 @@ model_params:
   euclid_obsc: True      # Use Euclid-specific obscuration mask (set False for other instruments)
   LP_filter_length: 3    # Low-pass filter kernel size for obscurations
 ```
+
+#### SED instrument response (`sed_response`)
+
+The polychromatic PSF is a weighted sum of `n_bins_lambda` monochromatic
+PSFs. Without `sed_response` (or with `enabled: False`), each SED is binned
+over its own wavelength range. With it, each bin weight is the number of
+photons the instrument detects in the bin:
+
+```{math}
+w_k = \frac{\int_{e_k}^{e_{k+1}} f(\lambda)\,R(\lambda)\,\mathrm{d}\lambda}
+{\int_{e_0}^{e_n} f(\lambda)\,R(\lambda)\,\mathrm{d}\lambda},
+```
+
+where {math}`f` is the SED and {math}`R` the instrument response.
+
+- **SED:** a photon spectral density (photons per unit wavelength, up to a
+  constant), with wavelengths in nm and any sampling, uniform or not. It is
+  linear between its samples and is not extrapolated.
+- **Bins:** the `n_bins_lambda` bins {math}`[e_k, e_{k+1}]` have equal widths. They
+  span the band where {math}`R` is at least `min_fraction` of its peak, cut to the
+  SED's range; a warning is issued when the SED does not cover the whole band.
+  The bin wavelength is the bin midpoint.
+- **Integral:** the trapezoidal rule on the union of the SED wavelengths, the
+  response wavelengths and the bin edges. No common grid or resampling is
+  needed.
+
+The rest of the SED processing is unchanged: `sed_sigma` noise,
+`sed_interp_pts_per_bin`, and the snapping of each wavelength to a feasible
+FFT size.
+
+Sources:
+
+- `euclid_svo_public`: the Euclid VIS full response (PLM transmission times
+  detector QE) of the SVO Filter Profile Service (`Euclid/VIS.vis`), shipped
+  in `wf_psf/instrument/data/` with a README giving its provenance and the
+  acknowledgement SVO asks for.
+- `euclid_mdb`: the PLM transmission at field point `plm_field_point` (`F1`
+  to `F9`) times the CCD quantum efficiency, read from the Euclid MDB tables
+  `plm_transmission_aux_path` (`PLMTransmissionVISNominalEOLCBE_*.csv`) and
+  `quantum_efficiency_aux_path`
+  (`VISCBEMeanDetectorQuantumEfficiencyNominalEOL_*.csv`). If either table is
+  not set or not found, a warning is logged and `euclid_svo_public` is used.
+
+The response belongs to the trained model. It is read from the training
+configuration that is copied into the run directory, so inference, star
+matching and metrics use the same response as training.
 
 ### 5. Parametric Model Hyperparameters
 
