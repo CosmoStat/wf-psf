@@ -71,7 +71,7 @@ TIP_TILT_INDICES = (1, 2)
 N_FIT_PARAMS = 3
 #: Relative precision of a chi-square computed from float32 renders (about
 #: 6e-8 relative). It floors the stopping tolerance, otherwise a poorly fitting
-#: star (chi2 ~ 2e4) can never meet an absolute tolerance of 1e-3 (D-018).
+#: star (chi2 ~ 2e4) can never meet an absolute tolerance of 1e-3.
 CHI2_FLOAT32_FLOOR = 2.0 * float(np.finfo(np.float32).eps)
 
 _MODEL_HOOKS = (
@@ -118,7 +118,7 @@ class MatchingConfig:
     fd_step : float
         Central finite-difference step in microns, for ``jacobian:
         finite_difference``. Keep it small compared with the PSF core: at
-        0.03 um (0.2 px) the shift matrix comes out 3 % low (D-019).
+        0.03 um (0.2 px) the shift matrix comes out 3 % low.
     lambda_init : float
         Initial Levenberg-Marquardt damping.
     batch_size : int
