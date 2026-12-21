@@ -10,10 +10,11 @@ with data :math:`d`, weights :math:`w` and a unit-flux model
 
 The flux :math:`a` is eliminated in closed form (variable projection; Golub &
 Pereyra 1973) and :math:`\zeta` is fitted by Levenberg-Marquardt on the
-profiled chi-square with Kaufman's (1975) Jacobian. The model enters only
-through two callables, so the same solver runs on the exact WaveDiff renders
-and on the fast-mode surrogate. The maths is in the project documentation
-(``methodology.md``).
+profiled chi-square with Kaufman's (1975) Jacobian. With ``fit_flux=False``
+the flux is held at :math:`a = 1` and only :math:`\zeta` is fitted. The model
+enters only through two callables, so the same solver runs on the exact
+WaveDiff renders and on the fast-mode surrogate. The maths is in the project
+documentation (``methodology.md``).
 
 :Authors: Tobias Liaudat <tobias.liaudat@cea.fr>
 """
@@ -54,6 +55,38 @@ def profile_flux(
     return flux, chi2
 
 
+def unit_flux_chi2(
+    d: np.ndarray, w: np.ndarray, p: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a unit flux and the chi-square at that flux, per star.
+
+    Parameters
+    ----------
+    d, w, p : np.ndarray
+        Data, weights and model, shape ``(n, H, W)``.
+
+    Returns
+    -------
+    flux : np.ndarray
+        Ones, shape ``(n,)``.
+    chi2 : np.ndarray
+        ``sum w (d - p)**2``, shape ``(n,)``.
+    """
+    return np.ones(len(d)), np.sum(w * (d - p) ** 2, axis=(1, 2))
+
+
+def _fixed_flux_system(d, w, p, dp):
+    """Return ``J^T J`` and ``J^T r`` at a unit flux.
+
+    ``J = -W^(1/2) dp`` and ``r = W^(1/2) (d - p)``; ``J^T r`` is half the
+    gradient of the chi-square.
+    """
+    sw = np.sqrt(w)
+    jac = -sw[:, None] * dp
+    res = sw * (d - p)
+    return np.einsum("bkhw,blhw->bkl", jac, jac), np.einsum("bkhw,bhw->bk", jac, res)
+
+
 def _projected_system(d, w, flux, p, dp):
     """Return ``J^T J`` and ``J^T r`` of the variable-projection problem.
 
@@ -80,9 +113,10 @@ class LMResult:
     zeta : np.ndarray
         Fitted parameters, shape ``(n, 2)``.
     flux : np.ndarray
-        Closed-form flux at ``zeta``, shape ``(n,)``.
+        Closed-form flux at ``zeta`` (ones with ``fit_flux=False``), shape
+        ``(n,)``.
     chi2 : np.ndarray
-        Profiled chi-square at ``zeta``, shape ``(n,)``.
+        Chi-square at ``zeta`` and that flux, shape ``(n,)``.
     psf : np.ndarray
         Unit-flux model at ``zeta``, shape ``(n, H, W)``.
     jacobian : np.ndarray
@@ -114,6 +148,7 @@ def levenberg_marquardt(
     rtol_chi2: float = 0.0,
     lambda_init: float = 1e-3,
     update_jacobian: bool = True,
+    fit_flux: bool = True,
 ) -> LMResult:
     """Fit two parameters per star on the flux-profiled chi-square.
 
@@ -148,6 +183,10 @@ def levenberg_marquardt(
         If True (default), the returned Jacobian is evaluated at the returned
         ``zeta`` for every star, including stars stopped by ``max_iter`` right
         after an accepted step.
+    fit_flux : bool, optional
+        If True (default), the flux is the closed-form least-squares value at
+        each ``zeta``. If False, it is held at 1 and the chi-square is
+        ``sum w (d - p)**2``.
 
     Returns
     -------
@@ -155,9 +194,10 @@ def levenberg_marquardt(
         Fitted parameters, flux, chi-square, model, Jacobian and status.
     """
     n = len(d)
+    flux_chi2 = profile_flux if fit_flux else unit_flux_chi2
     zeta = np.array(zeta0, dtype=np.float64)
     psf = render(zeta, np.arange(n))
-    flux, chi2 = profile_flux(d, w, psf)
+    flux, chi2 = flux_chi2(d, w, psf)
     jac = np.zeros((n, 2) + psf.shape[1:])
     lam = np.full(n, float(lambda_init))
     active = np.ones(n, dtype=bool)
@@ -174,7 +214,10 @@ def levenberg_marquardt(
             jac[upd] = jacobian(zeta[upd], upd)
             stale[upd] = False
 
-        jtj, jtr = _projected_system(d[idx], w[idx], flux[idx], psf[idx], jac[idx])
+        if fit_flux:
+            jtj, jtr = _projected_system(d[idx], w[idx], flux[idx], psf[idx], jac[idx])
+        else:
+            jtj, jtr = _fixed_flux_system(d[idx], w[idx], psf[idx], jac[idx])
         gauss_newton = np.einsum("bkl,bl->bk", np.linalg.pinv(jtj), jtr)
         predicted = np.einsum("bk,bk->b", jtr, gauss_newton)
         done = predicted < np.maximum(tol_chi2, rtol_chi2 * chi2[idx])
@@ -188,7 +231,7 @@ def levenberg_marquardt(
         damped = jtj + lam[idx, None, None] * (jtj * np.eye(2))
         zeta_try = zeta[idx] - np.einsum("bkl,bl->bk", np.linalg.pinv(damped), jtr)
         psf_try = render(zeta_try, idx)
-        flux_try, chi2_try = profile_flux(d[idx], w[idx], psf_try)
+        flux_try, chi2_try = flux_chi2(d[idx], w[idx], psf_try)
 
         accept = chi2_try < chi2[idx]
         acc = idx[accept]
