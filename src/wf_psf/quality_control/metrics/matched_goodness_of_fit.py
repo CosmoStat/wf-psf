@@ -146,9 +146,7 @@ class MatchedGoodnessOfFitMetric(QualityMetric):
                 f"has {len(sources)}; they must be aligned row by row."
             )
         masks = getattr(context.dataset, "masks", None)
-        snr = _optimal_snr(
-            result.stamps, getattr(context.dataset, "icovs", None), masks
-        )
+        snr = optimal_snr(result.stamps, getattr(context.dataset, "icovs", None), masks)
         snr = np.where(np.asarray(result.noise_model, dtype=bool), snr, np.nan)
         chi2 = np.asarray(result.chi2, dtype=float)
         # NaN where undefined, whatever the result's origin (a result reloaded
@@ -163,7 +161,7 @@ class MatchedGoodnessOfFitMetric(QualityMetric):
             "n_valid": np.asarray(result.n_valid, dtype=float),
             "model_flux_masked_fraction": _masked_flux_fraction(result.stamps, masks),
             "snr": snr,
-            "relative_model_error": _relative_model_error(chi2, dof, snr),
+            "relative_model_error": relative_model_error(chi2, dof, snr),
         }
 
 
@@ -193,7 +191,7 @@ def _masked_flux_fraction(stamps: np.ndarray, masks: np.ndarray | None) -> np.nd
         return np.where(total != 0, masked / total, np.nan)
 
 
-def _optimal_snr(
+def optimal_snr(
     stamps: np.ndarray, icovs: np.ndarray | None, masks: np.ndarray | None
 ) -> np.ndarray:
     """Return ``sqrt(sum icov * stamp**2)`` over each stamp's usable pixels.
@@ -225,7 +223,7 @@ def _optimal_snr(
     return np.where(usable.any(axis=(1, 2)), np.sqrt(signal2), np.nan)
 
 
-def _relative_model_error(
+def relative_model_error(
     chi2: np.ndarray, dof: np.ndarray, snr: np.ndarray
 ) -> np.ndarray:
     """Return ``sqrt(max(chi2 - dof, 0)) / snr`` (NaN where undefined).
