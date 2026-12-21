@@ -135,6 +135,12 @@ training:
       # Max polynomial degree of the parametric part.  chg to max_deg_param
       d_max: 2
 
+      # physical_poly: fit the tip/tilt (Zernike indices 1 and 2) of the
+      # parametric part. With False those rows are masked from the first cycle,
+      # so each star's tip/tilt lives only in its per-star term; use False with
+      # training_hparams.centroid_refinement. Default: True.
+      fit_tip_tilt: True
+
       # Flag to save optimisation history for parametric model; set to False for non-parametric-only
       # training
       save_optim_history_param: true
@@ -179,6 +185,24 @@ training:
 
     # Monitor function used during training for checkpoint saving, e.g. options: loss, val_loss, etc.
     monitor: loss
+
+    # physical_poly: refine each star's tip/tilt after every cycle but the last.
+    # The non-parametric tip/tilt is moved into each star's per-star term (no
+    # PSF changes), then each star's tip/tilt is fitted with the star matcher
+    # and used in the next cycle. Saved as
+    # centroid_refinement_<model><id>_cycle<n>.npz in the psf_model directory.
+    centroid_refinement:
+      enabled: False
+      # 'loss': the training loss's pixel weights and flux (default);
+      # 'inverse_variance': the maximum-likelihood fit with the icovs.
+      weights: loss
+      # Units of the dataset icovs: 'raw' (with norm_factor) or 'normalised'.
+      icov_units: raw
+      # Star-matching settings; the refinement sets weights, flux and init.
+      matching:
+        method: exact
+        jacobian: finite_difference
+        batch_size: 8
 
     # Optimizer to use during training. Options are: 'adam' or 'rectified_adam'.
     optimizer:
