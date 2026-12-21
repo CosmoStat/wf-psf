@@ -12,6 +12,7 @@ from wf_psf.inference.variable_projection import (
     fisher_errors,
     levenberg_marquardt,
     profile_flux,
+    unit_flux_chi2,
 )
 from wf_psf.tests.test_inference.toy_renderer import ToyRenderer, toy_problem
 
@@ -140,3 +141,39 @@ def test_lm_converges_with_float32_renders_and_poor_fit():
     assert np.all(res.chi2 > 1e4)
     assert res.converged.all()
     assert CHI2_FLOAT32_FLOOR == pytest.approx(2 * np.finfo(np.float32).eps)
+
+
+def test_unit_flux_chi2():
+    rng = np.random.default_rng(11)
+    d, w, p = rng.random((3, 2, 4, 4))
+    flux, chi2 = unit_flux_chi2(d, w, p)
+    np.testing.assert_array_equal(flux, np.ones(2))
+    np.testing.assert_allclose(chi2, np.sum(w * (d - p) ** 2, axis=(1, 2)))
+
+
+def test_lm_with_fixed_flux_recovers_offsets():
+    """With the flux held at 1, LM fits the offsets of unit-flux stars."""
+    rng = np.random.default_rng(12)
+    toy = ToyRenderer(5)
+    zeta_true = rng.uniform(-0.05, 0.05, size=(5, 2))
+    d = toy.render(zeta_true)
+    w = np.full(d.shape, 1e8)
+    res = levenberg_marquardt(
+        d, w, np.zeros((5, 2)), toy.render, toy.jacobian, tol_chi2=1e-10,
+        fit_flux=False,
+    )  # fmt: skip
+    assert res.converged.all()
+    np.testing.assert_allclose(res.zeta, zeta_true, atol=1e-6)
+    np.testing.assert_array_equal(res.flux, np.ones(5))
+    np.testing.assert_allclose(res.chi2, unit_flux_chi2(d, w, res.psf)[1])
+
+
+def test_lm_with_fixed_flux_never_increases_the_chi2():
+    """Steps are accepted only if they lower the unit-flux chi-square."""
+    toy, d, w, zeta_true, _ = toy_problem(np.random.default_rng(13))
+    zeta0 = zeta_true + 0.03
+    start = unit_flux_chi2(d, w, toy.render(zeta0))[1]
+    res = levenberg_marquardt(
+        d, w, zeta0, toy.render, toy.jacobian, max_iter=3, fit_flux=False
+    )
+    assert np.all(res.chi2 <= start)
