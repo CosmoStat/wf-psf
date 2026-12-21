@@ -30,6 +30,11 @@ the polychromatic PSF layer (:func:`_make_jvp_function`), three FFTs per
 wavelength and about 2.5 times faster in exact mode on a CPU; it mirrors the
 layer, so it must follow any change to it.
 
+The fit weights and flux can follow a training loss instead (``weights:
+uniform``, ``flux: fixed | renormalised``), e.g. to refine the centroids
+between training cycles; the returned flux, stamps and chi-square are then the
+inverse-variance values at the fitted tip/tilt.
+
 The returned stamps are always full-model renders. The model is used through
 its public attributes (:data:`_MODEL_HOOKS`); with ``interpolation_type: None``
 the physical layer looks positions up exactly, so the positions must be those
@@ -59,14 +64,14 @@ from wf_psf.inference.variable_projection import (
     LMResult,
     fisher_errors,
     levenberg_marquardt,
+    profile_flux,
 )
 from wf_psf.psf_models.tf_modules.tf_layers import TFBatchPolychromaticPSF
 from wf_psf.psf_models.tf_modules.tf_modules import TFBuildPhase
+from wf_psf.psf_models.zernike_projection import TIP_TILT_INDICES
 
 logger = logging.getLogger(__name__)
 
-#: Zernike indices (wf-psf convention, 0 = piston) fitted by the matcher.
-TIP_TILT_INDICES = (1, 2)
 #: Number of fitted parameters per star: flux and two tip/tilt offsets.
 N_FIT_PARAMS = 3
 #: Relative precision of a chi-square computed from float32 renders (about
@@ -132,6 +137,20 @@ class MatchingConfig:
     shift_matrix : list of list of float, optional
         Fast mode: 2x2 matrix mapping a tip/tilt offset (microns) to a pixel
         shift (row, col). Estimated from the model if omitted.
+    weights : {"inverse_variance", "uniform"}
+        Fit weights. ``inverse_variance`` (default): the per-pixel inverse
+        variance (maximum likelihood). ``uniform``: one weight per star on
+        every unmasked pixel, as in the masked training losses; its value, the
+        star's median positive inverse variance, only sets the scale of
+        ``tol_chi2``.
+    flux : {"fitted", "fixed", "renormalised"}
+        Flux of the fit. ``fitted`` (default): closed-form least squares at
+        each tip/tilt. ``fixed``: the unit-flux model. ``renormalised``: the
+        model divided by its sum over the fitted pixels (positive weight).
+        With any setting other than ``inverse_variance`` and ``fitted``, the
+        tip/tilt comes from that fit; the flux, stamps and chi-square
+        returned are the inverse-variance values at that tip/tilt, and no
+        Fisher errors are computed.
     """
 
     method: str = "exact"
@@ -147,11 +166,17 @@ class MatchingConfig:
     init: str = "auto"
     compute_errors: bool = True
     shift_matrix: tuple | None = None
+    weights: str = "inverse_variance"
+    flux: str = "fitted"
 
     def __post_init__(self):
         """Validate the configuration values."""
         if self.method not in ("fast", "exact"):
             raise ValueError(f"Unknown matching method '{self.method}'.")
+        if self.weights not in ("inverse_variance", "uniform"):
+            raise ValueError(f"Unknown matching weights '{self.weights}'.")
+        if self.flux not in ("fitted", "fixed", "renormalised"):
+            raise ValueError(f"Unknown matching flux '{self.flux}'.")
         if self.init not in ("auto", "zero", "moments"):
             raise ValueError(f"Unknown matching init '{self.init}'.")
         if self.jacobian not in ("analytic", "finite_difference"):
@@ -169,6 +194,11 @@ class MatchingConfig:
             if matrix.shape != (2, 2):
                 raise ValueError("'shift_matrix' must be a 2x2 matrix.")
             object.__setattr__(self, "shift_matrix", tuple(map(tuple, matrix)))
+
+    @property
+    def maximum_likelihood(self) -> bool:
+        """True for the inverse-variance fit with a fitted flux (the default)."""
+        return self.weights == "inverse_variance" and self.flux == "fitted"
 
     @classmethod
     def from_mapping(cls, mapping: Any = None) -> MatchingConfig:
@@ -502,6 +532,46 @@ class FourierShiftRenderer:
         return np.einsum("bshw,sk->bkhw", self.shift_jacobian(zeta, idx), self.matrix)
 
 
+class RenormalisedRenderer:
+    """Model divided by its sum over given pixels (``flux: renormalised``).
+
+    Wraps any renderer (exact or fast-mode surrogate): ``render`` returns
+    ``p / sum_v p`` and ``jacobian`` its derivative
+    ``dp / s - p (sum_v dp) / s**2``, with ``s = sum_v p`` over the pixels
+    ``v`` of each star.
+
+    Parameters
+    ----------
+    renderer : object
+        Renderer with ``render(zeta, idx)`` and ``jacobian(zeta, idx)``.
+    pixels : np.ndarray
+        Pixels of the sum, shape ``(n, H, W)``, aligned with the renderer's
+        stars (boolean or weights).
+    """
+
+    def __init__(self, renderer, pixels):
+        self.renderer = renderer
+        self.pixels = np.asarray(pixels, dtype=np.float64)
+
+    def render(self, zeta: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        """Return the renormalised stamps of the stars ``idx`` at ``zeta``."""
+        p = self.renderer.render(zeta, idx)
+        total = np.sum(self.pixels[idx] * p, axis=(1, 2))
+        return p / total[:, None, None]
+
+    def jacobian(self, zeta: np.ndarray, idx: np.ndarray) -> np.ndarray:
+        """Return ``d (p / s) / d zeta``, shape ``(n, 2, H, W)``."""
+        p = self.renderer.render(zeta, idx)
+        dp = self.renderer.jacobian(zeta, idx)
+        v = self.pixels[idx]
+        total = np.sum(v * p, axis=(1, 2))
+        dtotal = np.einsum("bkhw,bhw->bk", dp, v)
+        return (
+            dp / total[:, None, None, None]
+            - p[:, None] * (dtotal / total[:, None] ** 2)[:, :, None, None]
+        )
+
+
 def estimate_shift_matrix(
     renderer, psf_os: np.ndarray, zeta0: np.ndarray
 ) -> np.ndarray:
@@ -550,6 +620,8 @@ class MatchingResult:
         shape ``(n, H, W)``; full-model renders in every mode.
     flux : np.ndarray
         Fitted flux ``a`` (about 1 for normalised stamps). NaN if not fitted.
+        With fit weights or flux other than the default (inverse variance,
+        fitted flux), the inverse-variance least-squares flux at ``zeta``.
     zeta : np.ndarray
         Fitted tip/tilt offsets in microns, relative to the model's own
         tip/tilt, shape ``(n, 2)``.
@@ -807,6 +879,19 @@ class StarMatcher:
             )
         return np.nan_to_num(resolved.icovs, nan=0.0), usable, noise_model
 
+    @staticmethod
+    def _uniform_weights(weights: np.ndarray, masks: np.ndarray) -> np.ndarray:
+        """Return one weight per star on every unmasked pixel (``weights: uniform``).
+
+        The value is the star's median positive inverse variance (zero if it
+        has none, so that the star is not fitted). It does not change the
+        optimum, only the scale of the stopping tolerance.
+        """
+        level = np.array(
+            [np.median(w[w > 0]) if np.any(w > 0) else 0.0 for w in weights]
+        )
+        return np.where(masks, 0.0, level[:, None, None])
+
     def _surrogate(self, renderer, zeta) -> FourierShiftRenderer:
         """Return the fast-mode surrogate anchored at ``zeta`` (one oversampled render)."""
         psf_os = renderer.render_oversampled(zeta, np.arange(len(zeta)))
@@ -821,12 +906,16 @@ class StarMatcher:
     def _fit(self, renderer, d, w, zeta0) -> tuple[LMResult, np.ndarray]:
         """Fit every star of ``renderer``; return the fit and the Fisher errors."""
         cfg = self.config
+        errors = cfg.compute_errors and cfg.maximum_likelihood
 
         def lm(model, zeta, max_iter, tol):
+            if cfg.flux == "renormalised":
+                model = RenormalisedRenderer(model, w > 0)
             return levenberg_marquardt(
                 d, w, zeta, model.render, model.jacobian,
                 max_iter=max_iter, tol_chi2=tol, rtol_chi2=CHI2_FLOAT32_FLOOR,
-                lambda_init=cfg.lambda_init, update_jacobian=cfg.compute_errors,
+                lambda_init=cfg.lambda_init, update_jacobian=errors,
+                fit_flux=cfg.flux == "fitted",
             )  # fmt: skip
 
         # Exact mode is the fast schedule without surrogate stages.
@@ -847,7 +936,7 @@ class StarMatcher:
             res.converged = surrogate.converged
         sigma = (
             fisher_errors(w, res.flux, res.psf, res.jacobian)
-            if cfg.compute_errors
+            if errors
             else np.full((len(d), N_FIT_PARAMS), np.nan)
         )
         return res, sigma
@@ -884,7 +973,9 @@ class StarMatcher:
         Returns
         -------
         MatchingResult
-            Matched stamps, fit results and goodness-of-fit statistics.
+            Matched stamps, fit results and goodness-of-fit statistics. The
+            statistics always use the inverse variance, whatever
+            ``config.weights`` and ``config.flux``.
         """
         cfg = self.config
         sources = np.asarray(sources, dtype=np.float64)
@@ -900,7 +991,12 @@ class StarMatcher:
             else np.asarray(masks, dtype=bool)
         )
         weights, usable, noise_model = self._fit_weights(sources, masks, icovs)
-        fitted = (weights > 0).any(axis=(1, 2))
+        fit_weights = (
+            weights
+            if cfg.weights == "inverse_variance"
+            else self._uniform_weights(weights, masks)
+        )
+        fitted = (fit_weights > 0).any(axis=(1, 2))
         zeta_init = (
             self.initial_offsets(sources, masks)
             if zeta_init is None
@@ -922,15 +1018,20 @@ class StarMatcher:
             renderer = self._renderer(positions[rows], seds[rows])
             fit = fitted[rows]
             if fit.any():
-                res, sig = self._fit(
-                    renderer.subset(np.flatnonzero(fit)),
-                    sources[rows[fit]],
-                    weights[rows[fit]],
-                    zeta_init[rows[fit]],
-                )
+                sub = renderer.subset(np.flatnonzero(fit))
                 r = rows[fit]
-                stamps[r] = res.flux[:, None, None] * res.psf
-                flux[r], zeta[r], chi2[r], sigma[r] = res.flux, res.zeta, res.chi2, sig
+                res, sig = self._fit(sub, sources[r], fit_weights[r], zeta_init[r])
+                psf, res_flux, res_chi2 = res.psf, res.flux, res.chi2
+                if not cfg.maximum_likelihood:
+                    # The tip/tilt comes from another fit: report the
+                    # inverse-variance flux and chi-square at that tip/tilt.
+                    # The renormalised fit returns p / sum(p); render p again so
+                    # that the flux multiplies the unit-flux model.
+                    if cfg.flux == "renormalised":
+                        psf = sub.render(res.zeta, np.arange(len(r)))
+                    res_flux, res_chi2 = profile_flux(sources[r], weights[r], psf)
+                stamps[r] = res_flux[:, None, None] * psf
+                flux[r], zeta[r], chi2[r], sigma[r] = res_flux, res.zeta, res_chi2, sig
                 n_iter[r], converged[r] = res.n_iter, res.converged
             if not fit.all():  # nothing to fit: unit-flux model at the start
                 stamps[rows[~fit]] = renderer.render(
@@ -949,10 +1050,12 @@ class StarMatcher:
         dof, reduced, p_value = _chi2_statistics(chi2, n_valid)
 
         logger.info(
-            "Matched %d star(s) with method '%s' in %.1f s: %d converged, "
-            "median reduced chi2 %.3f.",
+            "Matched %d star(s) with method '%s' (weights '%s', flux '%s') in "
+            "%.1f s: %d converged, median reduced chi2 %.3f.",
             int(fitted.sum()),
             cfg.method,
+            cfg.weights,
+            cfg.flux,
             time.time() - t0,
             int(converged.sum()),
             float(np.nanmedian(reduced))
