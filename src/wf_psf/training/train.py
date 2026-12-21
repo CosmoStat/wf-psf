@@ -13,6 +13,11 @@ import time
 import tensorflow as tf
 import logging
 import wf_psf.training.train_utils as train_utils
+from wf_psf.training.centroid_refinement import (
+    CentroidRefinementConfig,
+    check_refinement_support,
+    refine_centroids,
+)
 from wf_psf.utils.optimizer import get_optimizer
 
 logger = logging.getLogger(__name__)
@@ -161,6 +166,22 @@ class TrainingParamsHandler:
 
         """
         return self.training_hparams.multi_cycle_params
+
+    @property
+    def centroid_refinement(self) -> CentroidRefinementConfig:
+        """Centroid refinement between cycles.
+
+        Read from ``training_hparams.centroid_refinement``; disabled if the
+        block is missing.
+
+        Returns
+        -------
+        CentroidRefinementConfig
+            The refinement configuration.
+        """
+        return CentroidRefinementConfig.from_mapping(
+            getattr(self.training_hparams, "centroid_refinement", None)
+        )
 
     @property
     def total_cycles(self):
@@ -392,11 +413,26 @@ def train(
     - Saves model weights to `psf_model_dir` per training cycle (or final one if not all saved)
     - Saves optimizer histories to `optimizer_dir`
     - Logs cycle information and time durations
+    - With ``training_hparams.centroid_refinement.enabled``, refines each
+      star's tip/tilt after every cycle but the last
+      (:func:`~wf_psf.training.centroid_refinement.refine_centroids`), before
+      that cycle's weights are saved, and saves the result to
+      ``psf_model_dir`` as ``centroid_refinement_<model><id>_cycle<n>.npz``.
+      The saved weights do not hold the per-star tip/tilt: cycle n + 1 starts
+      from the weights of cycle n and the ``tip_tilt_after`` of that file.
     """
     # Start measuring elapsed time
     starting_time = time.time()
 
     training_handler = TrainingParamsHandler(training_params)
+
+    refinement = training_handler.centroid_refinement
+    if refinement.enabled:
+        check_refinement_support(psf_model)
+        logger.info(
+            "Centroid refinement after each of the first %d cycle(s).",
+            training_handler.total_cycles - 1,
+        )
 
     # Model Training
     # -----------------------------------------------------
@@ -486,6 +522,25 @@ def train(
             sigmoid_power_k=training_handler.model_params.sample_weights_sigmoid.sigmoid_power_k,
             verbose=2,
         )
+
+        # Refine the stars' tip/tilt for the next cycle
+        if refinement.enabled and current_cycle < training_handler.total_cycles:
+            refined = refine_centroids(
+                psf_model,
+                refinement,
+                loss_type=training_handler.training_hparams.loss,
+                cycle=current_cycle,
+                is_training=training_adapter.is_training,
+            )
+            refined.save(
+                psf_model_dir
+                + "/centroid_refinement_"
+                + training_handler.model_name
+                + training_handler.id_name
+                + "_cycle"
+                + str(current_cycle)
+                + ".npz"
+            )
 
         # Save the weights at the end of the nth cycle
         if training_handler.multi_cycle_params.save_all_cycles:
