@@ -388,8 +388,17 @@ param_hparams:
   l2_param: 0.0             # L2 regularization weight for OPD/WFE
   n_zernikes: 15            # Number of Zernike polynomials
   d_max: 2                  # Maximum polynomial degree
+  fit_tip_tilt: True        # physical_poly: fit the tip/tilt (Zernikes 1, 2) of the field
   save_optim_history_param: True
 ```
+
+`fit_tip_tilt: False` (`physical_poly` only) masks the tip/tilt rows of the
+parametric field from the first cycle: their output and gradient are zero. A
+tip/tilt only translates the PSF, and each star's position in its stamp is set
+by its per-star term (`correct_centroids`), so the tip/tilt then lives only
+there. Use it with `training_hparams.centroid_refinement`. At positions without
+a per-star term (inference), the model then adds no tip/tilt from the
+parametric field.
 
 ### 6. Non-Parametric Model Hyperparameters
 
@@ -427,7 +436,48 @@ training_hparams:
     learning_rate_non_params: [1.0e-1, 1.0e-1]  # Per-cycle learning rate for non-parametric model
     n_epochs_params: [20, 20]                   # Per-cycle epochs for parametric model
     n_epochs_non_params: [100, 120]             # Per-cycle epochs for non-parametric model
+
+  centroid_refinement:       # physical_poly: refine each star's tip/tilt between cycles
+    enabled: False
+    weights: loss            # Options: 'loss', 'inverse_variance'
+    icov_units: raw          # Options: 'raw' (with norm_factor), 'normalised'
+    matching:                # Star-matching settings, except weights, flux and init
+      method: exact
+      jacobian: finite_difference
+      batch_size: 8
 ```
+
+**Centroid refinement Notes**
+- With `enabled: True`, the per-star tip/tilt is refined after every cycle but
+  the last (N cycles, N − 1 refinements). The first cycle uses the
+  moment-based tip/tilt (`correct_centroids: True`).
+- Each refinement first moves the tip/tilt of the non-parametric features
+  into each star's per-star term. The features' tip/tilt is their
+  least-squares projection on Zernikes 0–2 over the obscured pupil, computed
+  in closed form. Every PSF is unchanged by this step. The tip/tilt of each
+  training and validation star is then fitted with the star matcher
+  (`wf_psf.inference.star_matching`) and becomes the star's per-star value.
+  A star without a fit (no usable pixel) keeps its value. No star is added or
+  removed.
+- `weights: loss` fits with the training loss's pixel weights (uniform over
+  the unmasked pixels) and flux: fixed for `mse` and `mask_mse`, fitted for
+  `mask_mse_fitted_flux`, renormalised for `mask_mse_renormalised`. The
+  refinement and the next cycle then minimise the same objective, and no
+  star's loss increases. `weights: inverse_variance` uses the
+  maximum-likelihood fit with the dataset's `icovs`.
+- Each refinement is saved in the `psf_model` directory as
+  `centroid_refinement_<model_name><id_name>_cycle<n>.npz`: the tip/tilt
+  before, transferred and after, the matched centroid and flux, and χ²,
+  reduced χ² and relative model error for each star. The log gives the median
+  and standard deviation of the reduced χ² and of the relative model error
+  for the training and validation stars.
+- The per-star tip/tilt is not part of the model weights. The weights saved
+  after cycle n (features without tip/tilt) and that cycle's `tip_tilt_after`
+  together are the start of cycle n + 1.
+- Use it with `param_hparams.fit_tip_tilt: False`; otherwise a warning is
+  logged. The statistics need the dataset's `icovs` (with `norm_factor` when
+  `icov_units: raw`). Without `icovs` the stars are still refined, with the
+  loss's uniform weights, but their χ² statistics are NaN.
 
 **Monitor Notes**
 - The `monitor` field determines which metric is used to select and save model checkpoints.
