@@ -8,6 +8,7 @@ to manage the parameters of the psf physical polychromatic model.
 """
 
 from typing import Optional
+import numpy as np
 import tensorflow as tf
 from tensorflow.python.keras.engine import data_adapter
 from wf_psf.data.data_zernike_utils import (
@@ -16,6 +17,10 @@ from wf_psf.data.data_zernike_utils import (
     pad_tf_zernikes,
 )
 from wf_psf.psf_models import psf_models as psfm
+from wf_psf.psf_models.zernike_projection import (
+    TIP_TILT_INDICES,
+    ObscuredZernikeProjector,
+)
 from wf_psf.psf_models.tf_modules.tf_layers import (
     TFPolynomialZernikeField,
     TFZernikeOPD,
@@ -25,9 +30,13 @@ from wf_psf.psf_models.tf_modules.tf_layers import (
     TFPhysicalLayer,
 )
 from wf_psf.psf_models.tf_modules.tf_utils import ensure_tensor
+from wf_psf.utils.utils import calc_poly_position_mat
 import logging
 
 logger = logging.getLogger(__name__)
+
+#: Number of Zernikes up to tip/tilt (piston, tip, tilt).
+_N_UP_TO_TIP_TILT = max(TIP_TILT_INDICES) + 1
 
 
 @psfm.register_psfclass
@@ -220,12 +229,23 @@ class TFPhysicalPolychromaticField(tf.keras.Model):
                 random_seed=self.model_params.param_hparams.random_seed,
                 n_zernikes=self.model_params.param_hparams.n_zernikes,
                 d_max=self.model_params.param_hparams.d_max,
+                masked_zernikes=() if self.fit_tip_tilt else TIP_TILT_INDICES,
             )
         return self._tf_poly_Z_field
 
     @tf_poly_Z_field.deleter
     def tf_poly_Z_field(self):
         del self._tf_poly_Z_field
+
+    @property
+    def fit_tip_tilt(self) -> bool:
+        """Whether the parametric field fits the Zernike tip/tilt.
+
+        Read from ``param_hparams.fit_tip_tilt`` (default True). When False,
+        the field never produces tip/tilt, so the tip/tilt of each star comes
+        only from its per-star term in the physical layer.
+        """
+        return bool(getattr(self.model_params.param_hparams, "fit_tip_tilt", True))
 
     @property
     def tf_physical_layer(self):
@@ -266,6 +286,155 @@ class TFPhysicalPolychromaticField(tf.keras.Model):
                 opd_dim=self.opd_dim,
             )
         return self._tf_np_poly_opd
+
+    # === Per-star tip/tilt ===
+    def _per_star_contribution(self) -> np.ndarray:
+        """Return a copy of the per-star Zernike contribution, one row per star.
+
+        Columns are padded with zeros up to tip/tilt if there are fewer.
+
+        Raises
+        ------
+        ValueError
+            If the physical layer holds no per-star contribution (no
+            centroid correction, prior or CCD misalignment was assembled).
+        """
+        zks = np.array(self._zks_total_contribution.numpy(), dtype=np.float32)
+        n_stars = int(self.positions.shape[0])
+        if zks.shape[0] != n_stars:
+            raise ValueError(
+                f"The physical layer holds {zks.shape[0]} Zernike row(s) for "
+                f"{n_stars} star(s): the model has no per-star tip/tilt "
+                "(enable correct_centroids)."
+            )
+        if zks.shape[1] < _N_UP_TO_TIP_TILT:
+            zks = np.pad(zks, [(0, 0), (0, _N_UP_TO_TIP_TILT - zks.shape[1])])
+        return zks
+
+    @property
+    def tip_tilt_prior(self) -> np.ndarray:
+        """Per-star tip/tilt of the physical layer, in microns.
+
+        Returns
+        -------
+        np.ndarray
+            Shape ``(n_stars, 2)``: Zernike indices 1 and 2 of the fixed
+            per-star contribution (moment-based centroid correction, plus any
+            prior), rows aligned with ``self.positions``.
+        """
+        return self._per_star_contribution()[:, list(TIP_TILT_INDICES)].astype(
+            np.float64
+        )
+
+    def set_tip_tilt_prior(self, tip_tilt) -> None:
+        """Set the per-star tip/tilt of the physical layer.
+
+        Only Zernike indices 1 and 2 of the per-star contribution change. The
+        compiled train, test and predict functions are discarded so that the
+        next call traces the new values.
+
+        Parameters
+        ----------
+        tip_tilt : array_like
+            New tip/tilt in microns, shape ``(n_stars, 2)``, rows aligned with
+            ``self.positions``.
+
+        Raises
+        ------
+        ValueError
+            If the shape is wrong, if the model has no per-star tip/tilt, or
+            if it renders fewer Zernikes than piston, tip and tilt.
+        """
+        zks = self._per_star_contribution()
+        tip_tilt = np.asarray(tip_tilt, dtype=np.float32)
+        if tip_tilt.shape != (zks.shape[0], 2):
+            raise ValueError(
+                f"tip_tilt must have shape ({zks.shape[0]}, 2), got {tip_tilt.shape}."
+            )
+        if self._n_zks_total < _N_UP_TO_TIP_TILT:
+            raise ValueError(
+                f"The model renders only {self._n_zks_total} Zernike(s); "
+                f"tip/tilt needs {_N_UP_TO_TIP_TILT}."
+            )
+        zks[:, list(TIP_TILT_INDICES)] = tip_tilt
+        contribution = tf.convert_to_tensor(zks, dtype=tf.float32)
+        self._zks_total_contribution = contribution
+        self.tf_physical_layer.zks_prior = contribution
+        # Keras captured the old values in its compiled functions.
+        # A new compilation is needed to use the new values and is done in the next call.
+        self.train_function = None
+        self.test_function = None
+        self.predict_function = None
+
+    def nonparam_tip_tilt(self, input_positions=None) -> tuple[np.ndarray, np.ndarray]:
+        """Return the tip/tilt of the non-parametric OPD.
+
+        The tip/tilt is the least-squares fit of piston, tip and tilt over the
+        obscured pupil (:class:`ObscuredZernikeProjector`). The non-parametric
+        OPD at a position is ``pi(pos)^T alpha S``, linear in the features
+        ``S``, so its tip/tilt is the same combination of the features'.
+
+        Parameters
+        ----------
+        input_positions : array_like, optional
+            Positions, shape ``(n, 2)``. Defaults to the model's stars.
+
+        Returns
+        -------
+        features : np.ndarray
+            Tip/tilt of each feature ``S_k``, shape ``(n_poly, 2)``, microns.
+        stars : np.ndarray
+            Tip/tilt of the non-parametric OPD at each position, shape
+            ``(n, 2)``, microns.
+        """
+        layer = self.tf_np_poly_opd
+        # Piston is fitted too, so that a mean OPD over the pupil does not
+        # leak into the tip/tilt.
+        projector = ObscuredZernikeProjector(
+            self.zernike_maps.numpy()[:_N_UP_TO_TIP_TILT], self.obscurations.numpy()
+        )
+        features = projector.coefficients(layer.S_mat.numpy())[
+            :, list(TIP_TILT_INDICES)
+        ]
+        # The OPD at a position is sum_k feature_weights[k] * S_k.
+        positions = self.positions if input_positions is None else input_positions
+        poly = calc_poly_position_mat(
+            tf.convert_to_tensor(positions, dtype=tf.float32),
+            layer.x_lims,
+            layer.y_lims,
+            layer.d_max,
+        ).numpy()
+        feature_weights = poly.T.astype(np.float64) @ layer.alpha_mat.numpy().astype(
+            np.float64
+        )
+        return features, feature_weights @ features
+
+    def transfer_nonparam_tip_tilt(self) -> np.ndarray:
+        """Move the tip/tilt of the non-parametric OPD into the per-star term.
+
+        The tip/tilt of every non-parametric feature is subtracted from it
+        (least squares over the obscured pupil), so the non-parametric OPD has
+        no tip/tilt at any position. What it held at each star is added to
+        that star's tip/tilt in the physical layer. The total OPD of every
+        star, and so its PSF, is unchanged.
+
+        Returns
+        -------
+        np.ndarray
+            Tip/tilt moved for each star, shape ``(n_stars, 2)``, microns.
+        """
+        layer = self.tf_np_poly_opd
+        features, per_star = self.nonparam_tip_tilt()
+        # S_k <- S_k - t_k1 Z_1 - t_k2 Z_2 for every feature k, in float64.
+        maps = self.zernike_maps.numpy()[list(TIP_TILT_INDICES)].astype(np.float64)
+        s_mat = layer.S_mat.numpy().astype(np.float64)
+        layer.assign_S_mat(
+            tf.convert_to_tensor(
+                s_mat - np.tensordot(features, maps, axes=1), dtype=tf.float32
+            )
+        )
+        self.set_tip_tilt_prior(self.tip_tilt_prior + per_star)
+        return per_star
 
     def get_coeff_matrix(self):
         """Get coefficient matrix."""
