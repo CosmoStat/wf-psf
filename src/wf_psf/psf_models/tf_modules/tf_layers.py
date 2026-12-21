@@ -29,6 +29,11 @@ class TFPolynomialZernikeField(tf.keras.layers.Layer):
         Number of Zernike polynomials to consider
     d_max: int
         Max degree of polynomial determining the FoV variations.
+    masked_zernikes: sequence of int, optional
+        Zernike indices that the field never produces: their coefficients are
+        set to zero in the output, so they get no gradient and are never
+        fitted. Their rows of the coefficient matrix are zeroed at
+        initialisation and on assignment. Default: none.
 
     """
 
@@ -40,6 +45,7 @@ class TFPolynomialZernikeField(tf.keras.layers.Layer):
         n_zernikes=45,
         d_max=2,
         name="TF_poly_Z_field",
+        masked_zernikes=(),
     ):
         super().__init__(name=name)
 
@@ -51,6 +57,15 @@ class TFPolynomialZernikeField(tf.keras.layers.Layer):
         self.y_lims = y_lims
         self.random_seed = random_seed
 
+        self.masked_zernikes = tuple(sorted({int(k) for k in masked_zernikes}))
+        if any(k < 0 or k >= n_zernikes for k in self.masked_zernikes):
+            raise ValueError(
+                f"masked_zernikes {self.masked_zernikes} must lie in "
+                f"[0, {n_zernikes - 1}]."
+            )
+        keep = [0.0 if k in self.masked_zernikes else 1.0 for k in range(n_zernikes)]
+        self._zernike_mask = tf.constant(keep, dtype=tf.float32)
+
         self.init_coeff_matrix()
 
     def get_poly_coefficients_shape(self):
@@ -58,19 +73,22 @@ class TFPolynomialZernikeField(tf.keras.layers.Layer):
         return (self.n_zernikes, int((self.d_max + 1) * (self.d_max + 2) / 2))
 
     def assign_coeff_matrix(self, coeff_mat):
-        """Assign coefficient matrix."""
-        self.coeff_mat.assign(coeff_mat)
+        """Assign coefficient matrix (rows of masked Zernikes set to zero)."""
+        self.coeff_mat.assign(
+            tf.cast(coeff_mat, tf.float32) * self._zernike_mask[:, tf.newaxis]
+        )
 
     def get_coeff_matrix(self):
         """Get coefficient matrix."""
         return self.coeff_mat
 
     def init_coeff_matrix(self):
-        """Initialize coefficient matrix."""
+        """Initialize coefficient matrix (rows of masked Zernikes set to zero)."""
         tf.random.set_seed(self.random_seed)
         coef_init = tf.random_uniform_initializer(minval=-0.01, maxval=0.01)
         self.coeff_mat = tf.Variable(
-            initial_value=coef_init(self.get_poly_coefficients_shape()),
+            initial_value=coef_init(self.get_poly_coefficients_shape())
+            * self._zernike_mask[:, tf.newaxis],
             trainable=True,
             dtype=tf.float32,
         )
@@ -94,6 +112,8 @@ class TFPolynomialZernikeField(tf.keras.layers.Layer):
             positions, self.x_lims, self.y_lims, self.d_max
         )
         zernikes_coeffs = tf.transpose(tf.linalg.matmul(self.coeff_mat, poly_mat))
+        if self.masked_zernikes:
+            zernikes_coeffs = zernikes_coeffs * self._zernike_mask
 
         return zernikes_coeffs[:, :, tf.newaxis, tf.newaxis]
 
