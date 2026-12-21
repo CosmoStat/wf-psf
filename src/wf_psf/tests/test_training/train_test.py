@@ -237,6 +237,7 @@ def test_train_saves_optim_history_for_model_without_history_attributes(
     no history and must not be saved.
     """
     from unittest.mock import MagicMock
+    from wf_psf.training.centroid_refinement import CentroidRefinementConfig
     from wf_psf.utils.read_config import RecursiveNamespace
 
     handler = MagicMock()
@@ -245,6 +246,7 @@ def test_train_saves_optim_history_for_model_without_history_attributes(
     handler.id_name = "_test"
     handler.training_hparams.loss = "mse"
     handler.multi_cycle_params.save_all_cycles = True
+    handler.centroid_refinement = CentroidRefinementConfig()
     handler.model_params.param_hparams = RecursiveNamespace(
         save_optim_history_param=True
     )
