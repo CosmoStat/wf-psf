@@ -77,6 +77,28 @@ training:
     # Standard deviation of the multiplicative SED Gaussian noise.
     sed_sigma: 0
 
+    # Instrument response applied to the SEDs (optional block; omitted or
+    # disabled: each SED is binned over its own wavelength range, as before).
+    # When enabled, each SED (a photon spectral density, wavelengths in nm, any
+    # sampling) is multiplied by the response and integrated over n_bins_lambda
+    # equal-width bins spanning the band where the response is at least
+    # min_fraction of its peak.
+    sed_response:
+      enabled: False
+      # 'euclid_svo_public': Euclid VIS full response (PLM transmission x
+      #   detector QE) of the SVO Filter Profile Service, shipped with wf-psf.
+      # 'euclid_mdb': PLM transmission x CCD QE from the Euclid MDB tables below.
+      #   If a table is not found, a warning is logged and 'euclid_svo_public'
+      #   is used instead.
+      source: euclid_svo_public
+      # euclid_mdb only: PLM transmission table and its field-point column (F1-F9).
+      plm_transmission_aux_path: null
+      plm_field_point: F2
+      # euclid_mdb only: CCD quantum-efficiency table (column 'QE').
+      quantum_efficiency_aux_path: null
+      # Fraction of the response peak that bounds the integration band.
+      min_fraction: 0.01
+
     #Limits of the PSF field coordinates for the x axis.
     x_lims: [0.0, 1.0e+3]
 
@@ -147,8 +169,11 @@ training:
     # Loss function used during training.
     # Options: 'mask_mse' (Masked Mean Squared Error), 'mask_mse_fitted_flux'
     # (masked MSE after fitting one flux per star: constrains the PSF shape, not
-    # the stamp normalisation; for stamps normalised over their unmasked pixels)
-    # and 'mse' (Mean Squared Error).
+    # the stamp normalisation; for stamps normalised over their unmasked pixels),
+    # 'mask_mse_renormalised' (masked MSE after dividing the prediction by its
+    # sum over the unmasked pixels, as such stamps were: exact for masked stars,
+    # and the flux stays tied to the model, so light moved into the wings is
+    # taken from the core) and 'mse' (Mean Squared Error).
     # Default: 'mask_mse'. Choose 'mse' if the dataset does not include a mask.
     loss: mask_mse
 
