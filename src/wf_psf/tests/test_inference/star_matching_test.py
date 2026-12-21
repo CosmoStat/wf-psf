@@ -21,6 +21,7 @@ from wf_psf.inference.star_matching import (
     FourierShiftRenderer,
     MatchingConfig,
     MatchingResult,
+    RenormalisedRenderer,
     StarMatcher,
     ZernikeOffsetRenderer,
     _chi2_statistics,
@@ -481,3 +482,86 @@ def test_inference_config_path_uses_its_matching_block(monkeypatch, small_model)
     assert captured["config"].method == "exact" and captured["config"].batch_size == 3
     with pytest.raises(ValueError, match="psf_model or inference_config_path"):
         generate_matched_psf_models(dataset)
+
+
+# --------------------------------------------------------------------------- #
+# Fit weights and flux of a training loss
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "values, match",
+    [({"weights": "loss"}, "weights"), ({"flux": "free"}, "flux")],
+)
+def test_matching_config_rejects_unknown_weights_and_flux(values, match):
+    with pytest.raises(ValueError, match=match):
+        MatchingConfig(**values)
+
+
+def test_matching_config_maximum_likelihood_flag():
+    assert MatchingConfig().maximum_likelihood
+    assert not MatchingConfig(weights="uniform").maximum_likelihood
+    assert not MatchingConfig(flux="renormalised").maximum_likelihood
+
+
+def test_renormalised_renderer_sums_to_one_and_has_the_right_jacobian():
+    rng = np.random.default_rng(21)
+    toy = ToyRenderer(3)
+    pixels = rng.random((3, 32, 32)) > 0.3
+    model = RenormalisedRenderer(toy, pixels)
+    zeta, idx = rng.uniform(-0.03, 0.03, size=(3, 2)), np.arange(3)
+    p = model.render(zeta, idx)
+    np.testing.assert_allclose(np.sum(np.where(pixels, p, 0), axis=(1, 2)), 1.0)
+    h = 1e-5
+    numeric = np.stack(
+        [
+            (model.render(zeta + h * e, idx) - model.render(zeta - h * e, idx))
+            / (2 * h)
+            for e in np.eye(2)[:, None, :]
+        ],
+        axis=1,
+    )
+    analytic = model.jacobian(zeta, idx)
+    assert np.abs(analytic - numeric).max() < 1e-4 * np.abs(numeric).max()
+
+
+@pytest.mark.parametrize("flux", ["fitted", "fixed", "renormalised"])
+def test_matcher_with_uniform_weights(small_model, synthetic_stars, flux):
+    """The training-loss fits find the offsets; the statistics stay inverse-variance."""
+    model, params = small_model
+    sources, icovs, seds = synthetic_stars
+    masks = np.zeros(sources.shape, dtype=bool)
+    masks[:, :4, :] = True  # some masked pixels for the renormalisation
+    # Data normalised as the loss assumes: unit flux, or unit sum over the
+    # unmasked pixels.
+    scale = FLUX_TRUE.copy()
+    if flux == "renormalised":
+        clean = (
+            StarMatcher(model, params)
+            ._renderer(POSITIONS, seds)
+            .render(ZETA_TRUE, np.arange(3))
+        )
+        scale *= np.sum(np.where(masks, 0.0, clean), axis=(1, 2))
+    if flux != "fitted":
+        sources = sources / scale[:, None, None]
+        icovs = icovs * scale[:, None, None] ** 2
+    ml = StarMatcher(model, params, {"batch_size": 2}).match(
+        sources, POSITIONS, seds, icovs=icovs, masks=masks,
+        zeta_init=np.zeros((3, 2)),
+    )  # fmt: skip
+    res = StarMatcher(
+        model, params, {"batch_size": 2, "weights": "uniform", "flux": flux}
+    ).match(
+        sources, POSITIONS, seds, icovs=icovs, masks=masks,
+        zeta_init=np.zeros((3, 2)),
+    )  # fmt: skip
+    assert res.converged.all()
+    np.testing.assert_allclose(res.zeta, ZETA_TRUE, atol=1e-3)
+    # Statistics of the inverse-variance fit at the fitted tip/tilt.
+    expected_flux = FLUX_TRUE if flux == "fitted" else FLUX_TRUE / scale
+    np.testing.assert_allclose(res.flux, expected_flux, rtol=5e-3)
+    assert np.all(res.chi2 >= ml.chi2 * (1 - 1e-6))
+    np.testing.assert_allclose(res.chi2, ml.chi2, rtol=0.05)
+    np.testing.assert_allclose(
+        res.chi2, np.sum(icovs * (~masks) * (sources - res.stamps) ** 2, axis=(1, 2)),
+        rtol=1e-6,
+    )  # fmt: skip
+    assert np.isnan(res.sigma).all()
