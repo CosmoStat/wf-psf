@@ -18,6 +18,16 @@ from wf_psf.training.centroid_refinement import (
     check_refinement_support,
     refine_centroids,
 )
+from wf_psf.training.model_state import (
+    BestModelCheckpoint,
+    save_model,
+    saved_model_paths,
+)
+from wf_psf.training.validation_metrics import (
+    VALIDATION_METRICS,
+    ValidationMetricsConfig,
+    build_validation_callback,
+)
 from wf_psf.utils.optimizer import get_optimizer
 
 logger = logging.getLogger(__name__)
@@ -171,17 +181,50 @@ class TrainingParamsHandler:
     def centroid_refinement(self) -> CentroidRefinementConfig:
         """Centroid refinement between cycles.
 
-        Read from ``training_hparams.centroid_refinement``; disabled if the
-        block is missing.
+        Read from the ``training_hparams.centroid_refinement`` section;
+        disabled if the section is missing.
 
         Returns
         -------
         CentroidRefinementConfig
             The refinement configuration.
         """
-        return CentroidRefinementConfig.from_mapping(
+        return CentroidRefinementConfig.from_section(
             getattr(self.training_hparams, "centroid_refinement", None)
         )
+
+    @property
+    def monitor(self) -> str:
+        """Quantity minimised by the checkpoints (``training_hparams.monitor``).
+
+        Returns
+        -------
+        str
+            E.g. ``loss``, ``val_loss`` or one of
+            :data:`~wf_psf.training.validation_metrics.VALIDATION_METRICS`.
+        """
+        return self.training_hparams.monitor
+
+    @property
+    def validation_metrics(self) -> ValidationMetricsConfig:
+        """Per-epoch goodness of fit of the validation stars.
+
+        Read from the ``training_hparams.validation_metrics`` section;
+        disabled if the section is missing. Enabled whatever the section says
+        when the checkpoint monitor is one of the validation metrics, which
+        must then be computed.
+
+        Returns
+        -------
+        ValidationMetricsConfig
+            The configuration.
+        """
+        config = ValidationMetricsConfig.from_section(
+            getattr(self.training_hparams, "validation_metrics", None)
+        )
+        if self.monitor in VALIDATION_METRICS:
+            config.enabled = True
+        return config
 
     @property
     def total_cycles(self):
@@ -260,36 +303,28 @@ class TrainingParamsHandler:
     def _prepare_callbacks(
         self, checkpoint_dir, current_cycle, monitor="mean_squared_error"
     ):
-        """Prepare Callbacks.
-
-        A function to prepare to save the model as a callback.
+        """Prepare the checkpoint callback of a cycle.
 
         Parameters
         ----------
-        checkpoint_dir: str
-            Checkpoint directory
-        current_cycle: int
-            Integer representing the current cycle
+        checkpoint_dir : str
+            Checkpoint directory.
+        current_cycle : int
+            The current cycle.
+        monitor : str, optional
+            Quantity of the epoch logs to minimise.
 
         Returns
         -------
-            keras.callbacks.ModelCheckpoint class
-                Class to save the Keras model or model weights at some frequency
-
+        BestModelCheckpoint
+            Saves the weights and per-star tip/tilt of the cycle's best epoch
+            (lowest ``monitor`` over both parts of the cycle).
         """
-        # -----------------------------------------------------
-        logger.info("Preparing Keras model callback...")
-        return tf.keras.callbacks.ModelCheckpoint(
-            filepath_chkp_callback(
-                checkpoint_dir, self.model_name, self.id_name, current_cycle
-            ),
-            monitor=monitor,
-            verbose=1,
-            save_best_only=True,
-            save_weights_only=True,
-            mode="min",
-            save_freq="epoch",
+        logger.info("Preparing the checkpoint callback (monitor: %s)...", monitor)
+        weights_path, state_path = saved_model_paths(
+            checkpoint_dir, "checkpoint", self.model_name, self.id_name, current_cycle
         )
+        return BestModelCheckpoint(weights_path, state_path, monitor, current_cycle)
 
 
 def get_loss_and_metrics(training_handler):
@@ -408,18 +443,32 @@ def train(
     -------
     None
 
-    Side Effects
-    ------------
+    Notes
+    -----
+    Side effects:
+
     - Saves model weights to `psf_model_dir` per training cycle (or final one if not all saved)
     - Saves optimizer histories to `optimizer_dir`
     - Logs cycle information and time durations
+    - Saves to `checkpoint_dir`, for every cycle, the weights of the epoch
+      with the lowest ``training_hparams.monitor`` over both parts of the
+      cycle (:class:`~wf_psf.training.model_state.BestModelCheckpoint`).
+    - Next to every saved weights file (checkpoint or `psf_model_dir`),
+      saves the per-star tip/tilt that goes with them as
+      ``model_state_<model><id>_cycle<n>.npz``
+      (:class:`~wf_psf.training.model_state.ModelState`); the weights do not
+      hold it.
+    - With ``training_hparams.validation_metrics.enabled``, or a monitor among
+      :data:`~wf_psf.training.validation_metrics.VALIDATION_METRICS`, adds the
+      validation stars' median reduced chi-square and relative model error to
+      the epoch logs (:mod:`wf_psf.training.validation_metrics`).
     - With ``training_hparams.centroid_refinement.enabled``, refines each
       star's tip/tilt after every cycle but the last
       (:func:`~wf_psf.training.centroid_refinement.refine_centroids`), before
       that cycle's weights are saved, and saves the result to
       ``psf_model_dir`` as ``centroid_refinement_<model><id>_cycle<n>.npz``.
-      The saved weights do not hold the per-star tip/tilt: cycle n + 1 starts
-      from the weights of cycle n and the ``tip_tilt_after`` of that file.
+      The weights and model state saved in `psf_model_dir` after cycle n are
+      the start of cycle n + 1.
     """
     # Start measuring elapsed time
     starting_time = time.time()
@@ -432,6 +481,14 @@ def train(
         logger.info(
             "Centroid refinement after each of the first %d cycle(s).",
             training_handler.total_cycles - 1,
+        )
+
+    # Goodness of fit of the validation stars, computed at every epoch.
+    validation_metrics = training_handler.validation_metrics
+    validation_callback = None
+    if validation_metrics.enabled:
+        validation_callback = build_validation_callback(
+            psf_model, training_adapter, validation_metrics
         )
 
     # Model Training
@@ -467,8 +524,14 @@ def train(
         model_chkp_callback = training_handler._prepare_callbacks(
             checkpoint_dir,
             current_cycle,
-            monitor=training_handler.training_hparams.monitor,
+            monitor=training_handler.monitor,
         )
+        # The validation callback adds its metrics to the epoch logs, so it
+        # must run before the checkpoint callback, which may monitor them.
+        if validation_callback is None:
+            general_callback = [model_chkp_callback]
+        else:
+            general_callback = [validation_callback, model_chkp_callback]
 
         # Prepare the optimizers
         param_optim = get_optimizer(
@@ -511,9 +574,9 @@ def train(
             non_param_loss=loss,
             param_metrics=param_metrics,
             non_param_metrics=non_param_metrics,
-            param_callback=None,
-            non_param_callback=None,
-            general_callback=[model_chkp_callback],
+            param_callback=[model_chkp_callback.part_marker("parametric")],
+            non_param_callback=[model_chkp_callback.part_marker("non-parametric")],
+            general_callback=general_callback,
             first_run=True if current_cycle == 1 else False,
             cycle_def=training_handler.multi_cycle_params.cycle_def,
             use_sample_weights=training_handler.model_params.use_sample_weights,
@@ -542,15 +605,23 @@ def train(
                 + ".npz"
             )
 
+        if model_chkp_callback.best_state is not None:
+            logger.info(
+                "Cycle %d checkpoint: %s.",
+                current_cycle,
+                model_chkp_callback.best_state.describe(),
+            )
+        else:
+            logger.warning("Cycle %d: no checkpoint saved.", current_cycle)
+
         # Save the weights at the end of the nth cycle
         if training_handler.multi_cycle_params.save_all_cycles:
-            psf_model.save_weights(
-                psf_model_dir
-                + "/psf_model_"
-                + training_handler.model_name
-                + training_handler.id_name
-                + "_cycle"
-                + str(current_cycle)
+            save_model(
+                psf_model,
+                psf_model_dir,
+                training_handler.model_name,
+                training_handler.id_name,
+                current_cycle,
             )
 
         end_cycle = time.time()
@@ -569,13 +640,12 @@ def train(
 
     # Save last cycle if no cycles were saved
     if not training_handler.multi_cycle_params.save_all_cycles:
-        psf_model.save_weights(
-            psf_model_dir
-            + "/psf_model_"
-            + training_handler.model_name
-            + training_handler.id_name
-            + "_cycle"
-            + str(current_cycle)
+        save_model(
+            psf_model,
+            psf_model_dir,
+            training_handler.model_name,
+            training_handler.id_name,
+            current_cycle,
         )
 
     # Save optimisation history dictionary
