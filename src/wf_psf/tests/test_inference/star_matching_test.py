@@ -37,16 +37,15 @@ from wf_psf.utils.read_config import RecursiveNamespace
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
-def test_matching_config_defaults_and_mapping():
+def test_matching_config_defaults_and_section():
     cfg = MatchingConfig()
     assert cfg.method == "exact" and cfg.anchors == 2 and cfg.polish_max_iter == 3
     assert cfg.polish_tol_chi2 == pytest.approx(1e-3)
     assert cfg.jacobian == "finite_difference"
-    assert MatchingConfig.from_mapping(None) == cfg
-    assert MatchingConfig.from_mapping(cfg) is cfg
-    cfg2 = MatchingConfig.from_mapping({"method": "exact", "batch_size": 4})
+    assert MatchingConfig.from_section(None) == cfg
+    cfg2 = MatchingConfig.from_section({"method": "exact", "batch_size": 4})
     assert cfg2.method == "exact" and cfg2.batch_size == 4
-    cfg3 = MatchingConfig.from_mapping(RecursiveNamespace(method="exact", anchors=1))
+    cfg3 = MatchingConfig.from_section(RecursiveNamespace(method="exact", anchors=1))
     assert cfg3.anchors == 1
     cfg4 = MatchingConfig(shift_matrix=[[0, 6.8], [6.8, 0]])
     assert np.allclose(cfg4.shift_matrix, TOY_M)
@@ -62,12 +61,12 @@ def test_matching_config_defaults_and_mapping():
         ({"polish_max_iter": -1}, "polish_max_iter"),
         ({"tol_chi2": 0.0}, "tol_chi2"),
         ({"shift_matrix": [1.0, 2.0]}, "shift_matrix"),
-        ({"unknown_key": 1}, "Unknown matching configuration keys"),
+        ({"unknown_key": 1}, "Unknown key.*'matching'"),
     ],
 )
 def test_matching_config_validation(values, match):
     with pytest.raises(ValueError, match=match):
-        MatchingConfig.from_mapping(values)
+        MatchingConfig.from_section(values)
 
 
 # --------------------------------------------------------------------------- #

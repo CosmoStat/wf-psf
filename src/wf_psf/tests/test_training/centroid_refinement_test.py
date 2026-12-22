@@ -19,6 +19,7 @@ from wf_psf.training.centroid_refinement import (
     check_refinement_support,
     refine_centroids,
 )
+from wf_psf.training.validation_metrics import ValidationMetricsConfig
 from wf_psf.utils.read_config import RecursiveNamespace
 
 POSITIONS = np.array([[150.0, 250.0], [500.0, 520.0], [820.0, 330.0]], np.float32)
@@ -33,29 +34,30 @@ LOGGER = "wf_psf.training.centroid_refinement"
 # Configuration
 # --------------------------------------------------------------------------- #
 def test_config_defaults():
-    config = CentroidRefinementConfig.from_mapping(None)
+    config = CentroidRefinementConfig.from_section(None)
     assert not config.enabled
     assert (config.weights, config.icov_units) == ("loss", "raw")
     assert config.matching.compute_errors is False
     assert config.matching.method == MatchingConfig().method
 
 
-def test_config_from_a_namespace_with_a_matching_block():
+def test_config_from_a_namespace_with_a_matching_section():
     namespace = RecursiveNamespace(
         enabled=True,
         weights="inverse_variance",
         matching={"method": "fast", "batch_size": 4},
     )
-    config = CentroidRefinementConfig.from_mapping(namespace)
+    config = CentroidRefinementConfig.from_section(namespace)
     assert config.enabled and config.weights == "inverse_variance"
     assert (config.matching.method, config.matching.batch_size) == ("fast", 4)
     assert config.matching.compute_errors is False
 
 
 @pytest.mark.parametrize(
-    "mapping, message",
+    "section, message",
     [
-        ({"enable": True}, "Unknown centroid_refinement keys"),
+        ({"enable": True}, "Unknown key.*'centroid_refinement'"),
+        ({"matching": {"metod": "fast"}}, "Unknown key.*centroid_refinement.matching"),
         ({"matching": {"weights": "uniform"}}, "cannot set"),
         ({"matching": {"flux": "fixed"}}, "cannot set"),
         ({"matching": {"init": "zero"}}, "cannot set"),
@@ -63,9 +65,9 @@ def test_config_from_a_namespace_with_a_matching_block():
         ({"icov_units": "normalized"}, "icov_units"),
     ],
 )
-def test_config_rejects_bad_values(mapping, message):
+def test_config_rejects_bad_values(section, message):
     with pytest.raises(ValueError, match=message):
-        CentroidRefinementConfig.from_mapping(mapping)
+        CentroidRefinementConfig.from_section(section)
 
 
 @pytest.mark.parametrize("loss, flux", [*LOSS_FLUX.items(), (None, "fixed")])
@@ -300,6 +302,7 @@ def _run_train(mocker, tmp_path, total_cycles, enabled):
     handler.training_hparams.loss = "mask_mse_renormalised"
     handler.multi_cycle_params.save_all_cycles = True
     handler.centroid_refinement = CentroidRefinementConfig(enabled=enabled)
+    handler.validation_metrics = ValidationMetricsConfig()
     handler.model_params.param_hparams = RecursiveNamespace()
     handler.model_params.nonparam_hparams = RecursiveNamespace()
     mocker.patch.object(train, "TrainingParamsHandler", return_value=handler)
