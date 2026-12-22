@@ -42,6 +42,7 @@ from wf_psf.quality_control.metrics.matched_goodness_of_fit import (
     optimal_snr,
     relative_model_error,
 )
+from wf_psf.utils.read_config import read_section
 
 logger = logging.getLogger(__name__)
 
@@ -65,30 +66,7 @@ _MODEL_METHODS = ("tip_tilt_prior", "set_tip_tilt_prior", "transfer_nonparam_tip
 _MODEL_DATA = ("data", "positions")
 
 
-def _as_dict(mapping: Any) -> dict:
-    """Return a dict or a namespace (e.g. ``RecursiveNamespace``) as a dict."""
-    return dict(mapping) if isinstance(mapping, dict) else dict(vars(mapping))
-
-
-def _refinement_matching(mapping: Any) -> MatchingConfig:
-    """Build the ``matching`` block: Fisher errors off by default, no reserved key.
-
-    Raises
-    ------
-    ValueError
-        If the block sets a key that the refinement sets itself.
-    """
-    values = {} if mapping is None else _as_dict(mapping)
-    reserved = sorted(set(values) & set(_RESERVED_MATCHING_KEYS))
-    if reserved:
-        raise ValueError(
-            f"centroid_refinement.matching cannot set {reserved}: the "
-            "refinement sets them (see 'weights')."
-        )
-    return MatchingConfig.from_mapping({"compute_errors": False, **values})
-
-
-@dataclass(frozen=True)
+@dataclass
 class CentroidRefinementConfig:
     """Configuration of the refinement (``training_hparams.centroid_refinement``).
 
@@ -124,13 +102,15 @@ class CentroidRefinementConfig:
             raise ValueError(f"Unknown icov_units '{self.icov_units}'.")
 
     @classmethod
-    def from_mapping(cls, mapping: Any = None) -> CentroidRefinementConfig:
-        """Build a configuration from a dict, a namespace or ``None``.
+    def from_section(cls, section) -> CentroidRefinementConfig:
+        """Build the configuration from the ``centroid_refinement`` section.
 
         Parameters
         ----------
-        mapping : CentroidRefinementConfig, dict, RecursiveNamespace or None
-            Configuration values; missing keys take their default.
+        section : RecursiveNamespace, dict or None
+            The section, as read from the YAML file. Missing keys take their
+            default; ``None`` (no section) gives the default configuration,
+            with the refinement disabled.
 
         Returns
         -------
@@ -140,20 +120,22 @@ class CentroidRefinementConfig:
         Raises
         ------
         ValueError
-            If ``mapping`` or its ``matching`` block contains unknown keys, or
-            if the ``matching`` block sets a key reserved to the refinement.
+            If the section or its ``matching`` sub-section holds an unknown
+            key or an invalid value, or if ``matching`` sets ``weights``,
+            ``flux`` or ``init``, which the refinement sets itself.
         """
-        if mapping is None:
-            return cls()
-        if isinstance(mapping, cls):
-            return mapping
-        values = _as_dict(mapping)
-        unknown = sorted(set(values) - {f.name for f in fields(cls)})
-        if unknown:
-            raise ValueError(f"Unknown centroid_refinement keys: {unknown}.")
-        matching = values.pop("matching", None)
-        if not isinstance(matching, MatchingConfig):
-            matching = _refinement_matching(matching)
+        values = read_section(section, cls, "centroid_refinement")
+        matching = read_section(
+            values.pop("matching", None), MatchingConfig, "centroid_refinement.matching"
+        )
+        reserved = sorted(set(matching) & set(_RESERVED_MATCHING_KEYS))
+        if reserved:
+            raise ValueError(
+                f"centroid_refinement.matching cannot set {reserved}: the "
+                "refinement sets them (see 'weights')."
+            )
+        # The refinement needs no Fisher errors, unless the section asks for them.
+        matching = MatchingConfig(**{"compute_errors": False, **matching})
         return cls(matching=matching, **values)
 
     def matching_config(self, loss_type: str | None) -> MatchingConfig:
