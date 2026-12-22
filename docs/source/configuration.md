@@ -422,7 +422,11 @@ Controls batch size, loss function, monitor, optimizer selection, and multi-cycl
 training_hparams:
   batch_size: 32           # Number of samples per training batch
   loss: 'mask_mse'         # Loss function. Options: 'mask_mse', 'mask_mse_fitted_flux', 'mask_mse_renormalised', 'mse'
-  monitor: 'loss'          # Monitor function used during training for checkpoint saving, e.g. options: loss (training loss), val_loss, etc.
+  monitor: 'loss'          # Monitor function used during training for checkpoint saving, e.g. options: loss (training loss), val_loss, val_reduced_chi2, val_relative_model_error.
+  validation_metrics:      # Goodness of fit of the validation stars at every epoch
+    enabled: False         # Always on when monitor is val_reduced_chi2 or val_relative_model_error
+    icov_units: raw        # Options: 'raw' (with norm_factor), 'normalised'
+    batch_size: 32         # Stars rendered together
   optimizer:
     name: 'rectified_adam' # Options: 'adam', 'rectified_adam'
 
@@ -473,7 +477,9 @@ training_hparams:
   for the training and validation stars.
 - The per-star tip/tilt is not part of the model weights. The weights saved
   after cycle n (features without tip/tilt) and that cycle's `tip_tilt_after`
-  together are the start of cycle n + 1.
+  together are the start of cycle n + 1. The `model_state` file next to the
+  weights records the per-star tip/tilt that goes with them (see the Monitor
+  Notes).
 - Use it with `param_hparams.fit_tip_tilt: False`; otherwise a warning is
   logged. The statistics need the dataset's `icovs` (with `norm_factor` when
   `icov_units: raw`). Without `icovs` the stars are still refined, with the
@@ -481,6 +487,29 @@ training_hparams:
 
 **Monitor Notes**
 - The `monitor` field determines which metric is used to select and save model checkpoints.
+  For each cycle, the `checkpoint` directory keeps the weights of the epoch with the
+  lowest value of `monitor`, over both the parametric and the non-parametric parts of
+  the cycle, as `checkpoint_callback_<model_name><id_name>_cycle<n>`. The `psf_model`
+  directory keeps the weights at the end of a cycle (every cycle with
+  `save_all_cycles: True`, the last one otherwise).
+- Next to every saved weights file, `model_state_<model_name><id_name>_cycle<n>.npz`
+  records the per-star tip/tilt of the `physical_poly` physical layer that goes with
+  those weights (the weights do not hold it), the star positions, and the cycle, part,
+  epoch and value of `monitor` at which the weights were saved.
+  `wf_psf.training.model_state.load_saved_model` loads both into a model built on the
+  same stars, and refuses weights without their `model_state` file.
+- A `monitor` missing from the epoch logs stops the training at the first epoch.
+- `val_reduced_chi2` and `val_relative_model_error` come from `validation_metrics`, and
+  `monitor` set to one of them turns it on. At every epoch, each validation star is
+  rendered at its current tip/tilt, without a tip/tilt fit, and its flux is the
+  closed-form inverse-variance least-squares value `a`. Over the usable pixels (valid
+  mask, finite positive inverse variance `w`): `chi2 = sum w (d - a p)^2`,
+  `nu = n_valid - 1` and `S^2 = sum w (a p)^2`. The logged quantities are the medians
+  over the validation stars of `chi2 / nu` and of the relative model error
+  `sqrt(max(chi2 - nu, 0)) / S`. Stars without inverse variance are left out, and
+  the dataset must have `icovs`. Each epoch costs one more forward pass on the
+  validation stars. The validation stars are the test split of the training data, so a
+  checkpoint chosen on them is measured optimistically on the same stars.
 - `loss` refers to the training loss defined by the `loss` parameter (e.g. `mask_mse`, `mse`).
 - `mask_mse_fitted_flux` fits one flux per star (least squares over the unmasked pixels) before the masked MSE, so the loss constrains the PSF shape but not the stamp normalisation. Use it when stamps are normalised over their unmasked pixels only (real data with masked pixels set to 0): with `mask_mse`, a star with a fraction `f` of its flux masked is a target `1/(1-f)` too bright.
 - `mask_mse_renormalised` divides each prediction by its sum over the unmasked pixels before the masked MSE, which is how such stamps were normalised. It is exact for masked stars, like `mask_mse_fitted_flux`, but the flux is not free: prediction and target both sum to 1 over the unmasked pixels, so light the model puts in the PSF wings is taken from the core and the loss sees it. With a fitted flux, which matches the core, a faint halo spread over many pixels costs almost nothing. For a star with no masked pixel it equals `mask_mse`.
