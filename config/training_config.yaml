@@ -184,7 +184,24 @@ training:
     loss: mask_mse
 
     # Monitor function used during training for checkpoint saving, e.g. options: loss, val_loss, etc.
+    # Also val_reduced_chi2 and val_relative_model_error (see validation_metrics).
+    # The checkpoint directory keeps, for each cycle, the weights of the epoch
+    # with the lowest value over both parts of the cycle, and the per-star
+    # tip/tilt that goes with them (model_state_<model><id>_cycle<n>.npz).
     monitor: loss
+
+    # Goodness of fit of the validation stars at every epoch, added to the
+    # epoch logs and the optimisation history as val_reduced_chi2 and
+    # val_relative_model_error (medians over the validation stars): each star
+    # rendered at its current tip/tilt (no tip/tilt fit), closed-form
+    # inverse-variance flux, nu = n_valid - 1. Needs the dataset icovs.
+    # Computed whenever monitor is one of the two.
+    validation_metrics:
+      enabled: False
+      # Units of the dataset icovs: 'raw' (with norm_factor) or 'normalised'.
+      icov_units: raw
+      # Stars rendered together.
+      batch_size: 32
 
     # physical_poly: refine each star's tip/tilt after every cycle but the last.
     # The non-parametric tip/tilt is moved into each star's per-star term (no
