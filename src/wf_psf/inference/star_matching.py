@@ -69,6 +69,7 @@ from wf_psf.inference.variable_projection import (
 from wf_psf.psf_models.tf_modules.tf_layers import TFBatchPolychromaticPSF
 from wf_psf.psf_models.tf_modules.tf_modules import TFBuildPhase
 from wf_psf.psf_models.zernike_projection import TIP_TILT_INDICES
+from wf_psf.utils.read_config import read_section
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +93,7 @@ _MODEL_HOOKS = (
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
-@dataclass(frozen=True)
+@dataclass
 class MatchingConfig:
     """Configuration of the star matcher (``matching:`` block).
 
@@ -193,7 +194,7 @@ class MatchingConfig:
             matrix = np.asarray(self.shift_matrix, dtype=float)
             if matrix.shape != (2, 2):
                 raise ValueError("'shift_matrix' must be a 2x2 matrix.")
-            object.__setattr__(self, "shift_matrix", tuple(map(tuple, matrix)))
+            self.shift_matrix = tuple(map(tuple, matrix))
 
     @property
     def maximum_likelihood(self) -> bool:
@@ -201,13 +202,14 @@ class MatchingConfig:
         return self.weights == "inverse_variance" and self.flux == "fitted"
 
     @classmethod
-    def from_mapping(cls, mapping: Any = None) -> MatchingConfig:
-        """Build a configuration from a dict, a namespace or ``None``.
+    def from_section(cls, section) -> MatchingConfig:
+        """Build the configuration from the ``matching`` section.
 
         Parameters
         ----------
-        mapping : MatchingConfig, dict, RecursiveNamespace or None
-            Configuration values; missing keys take their default.
+        section : RecursiveNamespace, dict or None
+            The section, as read from the YAML file. Missing keys take their
+            default; ``None`` (no section) gives the default configuration.
 
         Returns
         -------
@@ -217,17 +219,9 @@ class MatchingConfig:
         Raises
         ------
         ValueError
-            If ``mapping`` contains unknown keys.
+            If a key is unknown or a value is invalid.
         """
-        if mapping is None:
-            return cls()
-        if isinstance(mapping, cls):
-            return mapping
-        values = dict(mapping) if isinstance(mapping, dict) else dict(vars(mapping))
-        unknown = sorted(set(values) - {f.name for f in fields(cls)})
-        if unknown:
-            raise ValueError(f"Unknown matching configuration keys: {unknown}.")
-        return cls(**values)
+        return cls(**read_section(section, cls, "matching"))
 
 
 # --------------------------------------------------------------------------- #
@@ -783,7 +777,9 @@ class StarMatcher:
         )
         if self.model_params is None:
             raise ValueError("model_params is required (not found on the model).")
-        self.config = MatchingConfig.from_mapping(config)
+        if not isinstance(config, MatchingConfig):
+            config = MatchingConfig.from_section(config)
+        self.config = config
         self._simPSF = simPSF
         self.shift_matrix = (
             None
