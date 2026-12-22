@@ -7,6 +7,7 @@ read configuration files.
 
 """
 
+import dataclasses
 import yaml
 from yaml.scanner import ScannerError
 from yaml.parser import ParserError
@@ -141,3 +142,52 @@ def read_stream(conf_file):
 
     for doc in docs:  # noqa: UP028
         yield doc
+
+
+def read_section(section, config_class, section_name: str) -> dict:
+    """Return the values of a configuration section, refusing unknown keys.
+
+    wf-psf reads its YAML files into :class:`RecursiveNamespace` objects, so a
+    section such as ``training_hparams.centroid_refinement`` arrives as a
+    namespace; Python callers and tests may pass a ``dict`` instead; a section
+    missing from the file is ``None``. This function turns any of the three
+    into a ``dict``, ready for ``config_class(**values)``.
+
+    Parameters
+    ----------
+    section : RecursiveNamespace, dict or None
+        The section. ``None`` gives an empty ``dict``: every setting then
+        takes its default.
+    config_class : type
+        The dataclass that holds the configuration; its fields are the keys
+        the section may hold.
+    section_name : str
+        Name of the section, for the error message.
+
+    Returns
+    -------
+    dict
+        The section's keys and values. Only the top level is converted: a
+        nested section stays a namespace or a ``dict``.
+
+    Raises
+    ------
+    ValueError
+        If the section holds a key that is not a field of ``config_class``,
+        such as a misspelt option, which would otherwise be ignored without a
+        word.
+    """
+    if section is None:
+        values = {}
+    elif isinstance(section, dict):
+        values = dict(section)
+    else:
+        values = dict(vars(section))
+    allowed = {field.name for field in dataclasses.fields(config_class)}
+    unknown = sorted(set(values) - allowed)
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) {unknown} in the '{section_name}' section; "
+            f"allowed: {sorted(allowed)}."
+        )
+    return values
